@@ -272,6 +272,19 @@ def test_vehicle_locations_are_deduped_by_vehicle_and_timestamp():
     assert ping["location_ping_id"] == f"bus1:{A}"
 
 
+def test_a_later_poll_reassigning_a_fix_moves_it_to_the_new_trip():
+    b = _builder()
+    b.add(_poll(A, [("bus1", "T1", SD, lon_at(0), A)]))
+    b.add(_poll(A + 15, [("bus1", "T2", SD, lon_at(0), A)]))
+    pkg = b.finish()
+    (ping,) = pkg.tables["vehicle_locations"]
+    assert ping["trip_id_scheduled"] == "T2"
+    assert ping["trip_id_performed"] == "T2"
+    assert b.trips["T1"].fixes == {}
+    assert [r["trip_id_performed"] for r in pkg.tables["trips_performed"]] == ["T2"]
+    assert pkg.counts["skipped_ping_trip_conflict"] == 1
+
+
 def test_unassigned_fixes_are_kept_on_their_local_date():
     b = _builder()
     noon = local("2026-11-05", "12:00:00")

@@ -315,13 +315,29 @@ class DayBuilder:
                 self.fixed_ts[(vid, ts)] = fixed
                 ts = fixed
             ping_id = f"{vid}:{ts}"
-            if ping_id in self.pings:
-                continue
+            desc = (
+                (vp.trip.trip_id, vp.trip.start_date, vp.trip.start_time)
+                if vp.HasField("trip")
+                else None
+            )
+            old = self.pings.get(ping_id)
+            if old is not None:
+                if old["_desc"] == desc:
+                    continue
+                # A later poll names another trip for this fix: it replaces the ping.
+                self._drop_ping(old, vid, ts)
             perf, d = (
                 self._resolve(vp.trip, ts) if vp.HasField("trip") else (None, None)
             )
             if perf is None and d is None:
                 d = datetime.fromtimestamp(ts, self.gtfs.tz).date()
+            new_key = (
+                self.trip_id_performed(perf.trip, perf.start_time)
+                if perf is not None
+                else None
+            )
+            if old is not None and old.get("_trip") != new_key:
+                self.skipped["ping_trip_conflict"] += 1
             if d != self.date:
                 continue
             pos = vp.position
@@ -338,10 +354,10 @@ class DayBuilder:
                 if vp.HasField("current_status")
                 else None,
                 "stop_id": vp.stop_id or None,
+                "_desc": desc,
             }
             if perf is not None:
-                key = self.trip_id_performed(perf.trip, perf.start_time)
-                row["_trip"] = key
+                row["_trip"] = new_key
                 row["trip_id_scheduled"] = perf.trip.trip_id
                 if vp.HasField("current_stop_sequence"):
                     idx = match_stop(
@@ -358,6 +374,17 @@ class DayBuilder:
                     row["trip_stop_sequence"] = idx + 1 if idx is not None else None
                 perf.fixes[vid][ts] = (pos.latitude, pos.longitude)
             self.pings[ping_id] = row
+
+    def _drop_ping(self, row: dict[str, Any], vid: str, ts: int) -> None:
+        """Remove a ping and its fix on the trip it was assigned to."""
+        del self.pings[row["location_ping_id"]]
+        key = row.get("_trip")
+        if key is None:
+            return
+        fixes = self.trips[key].fixes
+        fixes[vid].pop(ts, None)
+        if not fixes[vid]:
+            del fixes[vid]
 
     def _add_tu(self, msg: FeedMessage, c: float) -> None:
         header_ts = msg.header.timestamp or int(c)
@@ -456,6 +483,7 @@ class DayBuilder:
                 self._prediction_rows(key, perf, owner, acts)
             )
         for row in sorted(self.pings.values(), key=lambda r: r["location_ping_id"]):
+            row.pop("_desc")
             key = row.pop("_trip", None)
             if key is not None and owners.get(key) == row["vehicle_id"]:
                 row["trip_id_performed"] = key
