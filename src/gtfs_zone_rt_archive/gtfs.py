@@ -215,6 +215,12 @@ class Gtfs:
             base += start - offsets[0][1]
         return [(base + a, base + dep) for a, dep in offsets]
 
+    @staticmethod
+    def in_span(sched: list[tuple[int, int]], t: float) -> bool:
+        """Whether epoch `t` is within SLACK of a schedule's first departure to
+        last arrival."""
+        return sched[0][1] - SLACK <= t <= sched[-1][0] + SLACK
+
     def service_date(self, trip: Trip, t: float, start_time: str | None) -> date | None:
         """The service date of the instance of `trip` observed at epoch `t`.
 
@@ -236,8 +242,7 @@ class Gtfs:
             sched = self.schedule(trip, d, start_time)
             if sched is None:
                 return None
-            start, end = sched[0][1], sched[-1][0]
-            key = (not (start - SLACK <= t <= end + SLACK), abs(start - t), d)
+            key = (not self.in_span(sched, t), abs(sched[0][1] - t), d)
             if best is None or key < best:
                 best = key
         return best[2] if best else None

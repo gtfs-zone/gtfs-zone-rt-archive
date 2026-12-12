@@ -264,7 +264,16 @@ class DayBuilder:
             self.skipped["unknown_trip"] += 1
             return None, None
         start_time = desc.start_time or None
-        d = _start_date(desc) or self.gtfs.service_date(trip, t, start_time)
+        d = _start_date(desc)
+        if d is not None:
+            # Amtrak sends the split date as start_date for sections that
+            # split off mid-route; drop a start_date whose instance is not running.
+            sched = self.gtfs.schedule(trip, d, start_time)
+            if sched is not None and not self.gtfs.in_span(sched, t):
+                self.skipped["start_date_outside_span"] += 1
+                d = None
+        if d is None:
+            d = self.gtfs.service_date(trip, t, start_time)
         if d != self.date:
             return None, d
         key = self.trip_id_performed(trip, start_time)

@@ -1,7 +1,7 @@
 """tides: delay propagation, prediction dedup and withdrawal, performed trips."""
 
 from collections import Counter
-from datetime import date
+from datetime import date, timedelta
 
 from google.transit import gtfs_realtime_pb2
 from helpers import gtfs_zip, local, lon_at, tu_message, vp_message
@@ -236,13 +236,15 @@ def test_two_vehicles_on_a_trip_the_one_with_more_fixes_owns_it():
 
 def test_trips_of_other_dates_and_without_gps_are_left_out():
     b = _builder()
+    day_before = A - 86400
     b.add(
         _poll(
-            A,
-            [("bus9", "T1", "20261104", lon_at(0), A)],
-            [("T2", SD, [(1, 0)]), ("T1", "20261104", [(1, 0)])],
+            day_before,
+            [("bus9", "T1", "20261104", lon_at(0), day_before)],
+            [("T1", "20261104", [(1, 0)])],
         )
     )
+    b.add(_poll(A, updates=[("T2", SD, [(1, 0)])]))
     pkg = b.finish()
     assert pkg.tables["trips_performed"] == []
     assert pkg.tables["vehicle_locations"] == []
@@ -340,3 +342,33 @@ def test_trip_update_timestamps_follow_their_vehicle_fix():
     tu.entity[0].trip_update.timestamp = bad
     b.add(Poll(c, vp_message(c, [("t1", "T1", SD, PACIFIC_LON, bad)]), tu, None))
     assert _predictions(b.finish(), 3) == [(iso(bad + H3), iso(C + 60))]
+
+
+def _desc(start_date=""):
+    desc = gtfs_realtime_pb2.TripDescriptor(trip_id="T1")
+    if start_date:
+        desc.start_date = start_date
+    return desc
+
+
+def test_a_start_date_whose_instance_is_not_running_falls_back():
+    earlier = D - timedelta(days=2)
+    b = DayBuilder(G, earlier, "test")
+    perf, d = b._resolve(_desc(SD), A - 2 * 86400 + 300)
+    assert d == earlier
+    assert perf is not None
+    assert b.skipped["start_date_outside_span"] == 1
+
+
+def test_a_start_date_whose_instance_is_running_is_kept():
+    b = _builder()
+    perf, d = b._resolve(_desc(SD), A + 300)
+    assert d == D
+    assert perf is not None
+    assert not b.skipped
+
+
+def test_without_a_start_date_the_service_date_is_inferred():
+    b = _builder()
+    assert b._resolve(_desc(), A + 300)[1] == D
+    assert not b.skipped
