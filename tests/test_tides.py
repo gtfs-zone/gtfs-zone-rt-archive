@@ -1,5 +1,6 @@
 """tides: delay propagation, prediction dedup and withdrawal, performed trips."""
 
+from collections import Counter
 from datetime import date
 
 from google.transit import gtfs_realtime_pb2
@@ -63,6 +64,58 @@ def test_skipped_and_no_data_stops():
     assert states[0] == (A + 60, A + 60, "Scheduled")
     assert states[1] == (None, None, "Skipped")
     assert 2 not in states
+
+
+def test_stop_sequence_and_stop_id_that_agree_match_by_sequence():
+    def build(tu):
+        tu.stop_time_update.add(stop_sequence=2, stop_id="B").arrival.delay = 60
+
+    states = predict(T1, SCHED, _tu(build))
+    assert 0 not in states
+    assert states[1] == (B + 60, B + 60, "Scheduled")
+
+
+def test_a_stop_sequence_shifted_by_one_matches_by_stop_id():
+    def build(tu):
+        tu.stop_time_update.add(stop_sequence=3, stop_id="B").arrival.delay = 60
+        tu.stop_time_update.add(stop_sequence=4, stop_id="C").arrival.delay = 120
+
+    states = predict(T1, SCHED, _tu(build))
+    assert 0 not in states
+    assert states[1] == (B + 60, B + 60, "Scheduled")
+    assert states[2] == (C + 120, C + 120, "Scheduled")
+
+
+def test_a_stop_id_not_in_the_trip_drops_the_update():
+    skipped = Counter()
+
+    def build(tu):
+        tu.stop_time_update.add(stop_sequence=2, stop_id="X").arrival.delay = 60
+        tu.stop_time_update.add(stop_sequence=4, stop_id="C").arrival.delay = 120
+
+    states = predict(T1, SCHED, _tu(build), skipped)
+    assert 1 not in states
+    assert states[2] == (C + 120, C + 120, "Scheduled")
+    assert skipped["stop_id_mismatch"] == 1
+
+
+def _vp_stop(seq, stop_id):
+    msg = vp_message(A, [("bus1", "T1", SD, lon_at(0), A)])
+    msg.entity[0].vehicle.current_stop_sequence = seq
+    msg.entity[0].vehicle.stop_id = stop_id
+    b = _builder()
+    b.add(Poll(A, msg, None, None))
+    pkg = b.finish()
+    (row,) = pkg.tables["vehicle_locations"]
+    return row["scheduled_stop_sequence"], row["trip_stop_sequence"], pkg.counts
+
+
+def test_vehicle_stop_sequence_is_checked_against_its_stop_id():
+    assert _vp_stop(2, "B")[:2] == (2, 2)
+    assert _vp_stop(3, "B")[:2] == (2, 2)
+    seq, idx, counts = _vp_stop(2, "X")
+    assert (seq, idx) == (None, None)
+    assert counts["skipped_stop_id_mismatch"] == 1
 
 
 def test_canceled_trip_skips_every_stop():

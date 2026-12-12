@@ -74,35 +74,61 @@ def _start_date(desc: Any) -> date | None:  # noqa: ANN401 - protobuf message
         return None
 
 
+def _stop_index(trip: Trip, stop_id: str, after: int = -1) -> int | None:
+    """Index of the first stop_time after `after` at `stop_id`."""
+    return next(
+        (
+            i
+            for i in range(after + 1, len(trip.stop_times))
+            if trip.stop_times[i].stop_id == stop_id
+        ),
+        None,
+    )
+
+
+def match_stop(
+    trip: Trip,
+    seq: int | None,
+    stop_id: str,
+    after: int = -1,
+    skipped: Counter[str] | None = None,
+) -> int | None:
+    """Stop index for a stop_sequence and/or stop_id.
+
+    The stop_sequence wins when its stop_time has the same stop_id (or none is
+    given); otherwise the stop_id is searched after `after`. A stop_id not in
+    the trip matches nothing and is counted in `skipped`.
+    """
+    idx = trip.index_of_sequence.get(seq) if seq is not None else None
+    if not stop_id or (idx is not None and trip.stop_times[idx].stop_id == stop_id):
+        return idx
+    found = _stop_index(trip, stop_id, after)
+    if found is None and seq is not None and skipped is not None:
+        skipped["stop_id_mismatch"] += 1
+    return found
+
+
 def predict(
     trip: Trip,
     sched: list[tuple[int, int]],
     tu: Any,  # noqa: ANN401 - protobuf message
+    skipped: Counter[str] | None = None,
 ) -> dict[int, State]:
     """Predicted state per stop index for one TripUpdate.
 
-    StopTimeUpdates match by stop_sequence, else by stop_id after the
-    previous match. Delay-only events become scheduled + delay, and the last
-    delay carries on to later stops until the next update. Stops before the
-    first update get no prediction; NO_DATA clears the carried delay.
+    StopTimeUpdates match by stop_sequence when its stop_id agrees, else by
+    stop_id after the previous match. Delay-only events become scheduled +
+    delay, and the last delay carries on to later stops until the next
+    update. Stops before the first update get no prediction; NO_DATA clears
+    the carried delay.
     """
     if tu.trip.schedule_relationship == _TRIP.CANCELED:
         return {i: (None, None, "Skipped") for i in range(len(sched))}
     by_index: dict[int, Any] = {}
     after = -1
     for stu in tu.stop_time_update:
-        idx = None
-        if stu.HasField("stop_sequence"):
-            idx = trip.index_of_sequence.get(stu.stop_sequence)
-        elif stu.stop_id:
-            idx = next(
-                (
-                    i
-                    for i in range(after + 1, len(trip.stop_times))
-                    if trip.stop_times[i].stop_id == stu.stop_id
-                ),
-                None,
-            )
+        seq = stu.stop_sequence if stu.HasField("stop_sequence") else None
+        idx = match_stop(trip, seq, stu.stop_id, after, skipped)
         if idx is not None and idx not in by_index:
             by_index[idx] = stu
             after = max(after, idx)
@@ -306,8 +332,17 @@ class DayBuilder:
                 row["_trip"] = key
                 row["trip_id_scheduled"] = perf.trip.trip_id
                 if vp.HasField("current_stop_sequence"):
-                    idx = perf.trip.index_of_sequence.get(vp.current_stop_sequence)
-                    row["scheduled_stop_sequence"] = vp.current_stop_sequence
+                    idx = match_stop(
+                        perf.trip,
+                        vp.current_stop_sequence,
+                        vp.stop_id,
+                        skipped=self.skipped,
+                    )
+                    row["scheduled_stop_sequence"] = (
+                        perf.trip.stop_times[idx].stop_sequence
+                        if idx is not None
+                        else None
+                    )
                     row["trip_stop_sequence"] = idx + 1 if idx is not None else None
                 perf.fixes[vid][ts] = (pos.latitude, pos.longitude)
             self.pings[ping_id] = row
@@ -330,7 +365,7 @@ class DayBuilder:
             if key in seen or ts < perf.last_tu_ts:
                 continue  # a second update for the trip, or an older one
             seen.add(key)
-            states = predict(perf.trip, perf.sched, tu)
+            states = predict(perf.trip, perf.sched, tu, self.skipped)
             for idx in set(perf.last) | set(states):
                 self._emit(perf, idx, ts, states.get(idx, WITHDRAWN), vid)
             perf.last_tu_ts = ts
