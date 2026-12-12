@@ -223,6 +223,19 @@ def test_stop_visits_and_trips_performed_use_the_gps():
     assert all(v["service_date"] == "2026-11-05" for v in visits)
 
 
+def test_stop_visits_record_how_actuals_were_derived():
+    # Fixes 330 m apart: at A, interpolated past B, C never reached.
+    b = _builder()
+    _drive(b, A, B + 300, step=240)
+    pkg = b.finish()
+    visits = pkg.tables["stop_visits"]
+    assert [v["actual_source"] for v in visits] == ["Observed", "Interpolated", None]
+    assert visits[1]["dwell"] is None
+    assert visits[2]["actual_departure_time"] is None
+    assert pkg.counts["stop_visits_observed"] == 1
+    assert pkg.counts["stop_visits_interpolated"] == 1
+
+
 def test_two_vehicles_on_a_trip_the_one_with_more_fixes_owns_it():
     b = _builder()
     _drive(b, A - 60, B, vid="bus1")

@@ -45,6 +45,9 @@ _STATUS = {
     _VP.IN_TRANSIT_TO: "In transit to",
 }
 
+# stop_visits.actual_source by Actual.approx
+_SOURCE = {False: "Observed", True: "Interpolated"}
+
 # (predicted arrival, predicted departure, schedule_relationship); all None
 # is a withdrawal.
 State = tuple[int | None, int | None, str | None]
@@ -461,6 +464,9 @@ class DayBuilder:
             row["service_date"] = d
         counts = {t: len(rows) for t, rows in tables.items()}
         counts["trips_without_vehicle_locations"] = dropped
+        sources = Counter(r["actual_source"] for r in tables["stop_visits"])
+        counts["stop_visits_observed"] = sources["Observed"]
+        counts["stop_visits_interpolated"] = sources["Interpolated"]
         counts.update(self.gtfs.counts)
         counts.update({f"skipped_{k}": v for k, v in sorted(self.skipped.items())})
         return Package(tables, counts)
@@ -514,6 +520,7 @@ class DayBuilder:
                     "actual_arrival_time": iso(a.arrival) if a else None,
                     "actual_departure_time": iso(a.departure) if a else None,
                     "schedule_relationship": "Scheduled",
+                    "actual_source": _SOURCE[a.approx] if a else None,
                 }
             )
         return out
