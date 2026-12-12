@@ -13,6 +13,7 @@ GAP = 300  # seconds; fixes further apart than this are not interpolated across
 DEP_OFFSET = 50  # metres past the origin that count as departed
 NEAR = 100  # metres from a stop that count as at the stop
 MAX_SPEED = 40  # m/s; faster forward moves along the trip are projection jumps
+BACKTRACK = 50  # metres a kept fix may fall back along the trip (GPS jitter)
 
 
 @dataclass(frozen=True)
@@ -27,9 +28,41 @@ class Actual:
         return self.arrival if self.arrival is not None else self.departure
 
 
-def actual_times(
-    line: TripLine, fixes: list[tuple[int, float, tuple[float, float]]]
-) -> dict[int, Actual]:
+Fix = tuple[int, float, tuple[float, float]]
+
+
+def _ordered(fixes: list[Fix]) -> list[Fix]:
+    """The longest run of fixes that moves along the trip plausibly.
+
+    Between kept fixes the distance never falls back more than BACKTRACK
+    metres and never advances faster than MAX_SPEED. Out-of-order fixes
+    (deadhead, layover, the previous trip's tail) are dropped.
+    """
+    pts: list[Fix] = []
+    for fix in sorted(fixes):
+        if not pts or fix[0] != pts[-1][0]:
+            pts.append(fix)
+    if not pts:
+        return []
+    # Longest chain ending at each fix, and the fix before it in that chain.
+    length = [1] * len(pts)
+    prev = [-1] * len(pts)
+    for i, (ts, d, _) in enumerate(pts):
+        for j in range(i):
+            pt, pd, _ = pts[j]
+            if d < pd - BACKTRACK or (d - pd) / (ts - pt) > MAX_SPEED:
+                continue
+            if length[j] + 1 >= length[i]:
+                length[i], prev[i] = length[j] + 1, j
+    i = max(range(len(pts)), key=lambda k: (length[k], k))
+    kept: list[Fix] = []
+    while i >= 0:
+        kept.append(pts[i])
+        i = prev[i]
+    return kept[::-1]
+
+
+def actual_times(line: TripLine, fixes: list[Fix]) -> dict[int, Actual]:
     """Actual times by stop index for each stop the vehicle reached.
 
     `fixes` are TripLine.fix() results. A stop with fixes within NEAR metres
@@ -37,17 +70,7 @@ def actual_times(
     are the interpolated time the vehicle's distance along the polyline
     crossed the stop (approx). The origin has no arrival.
     """
-    pts: list[tuple[int, float, tuple[float, float]]] = []
-    for ts, d, xy in sorted(fixes):
-        if pts and ts == pts[-1][0]:
-            continue
-        if pts:
-            pt, pd, _ = pts[-1]
-            if d <= pd:
-                d = pd
-            elif (d - pd) / (ts - pt) > MAX_SPEED:
-                continue
-        pts.append((ts, d, xy))
+    pts = _ordered(fixes)
     out: dict[int, Actual] = {}
     lo = 0  # index of the first fix after the previous stop was reached
     for k, (sxy, target) in enumerate(zip(line.xy, line.dists, strict=True)):
