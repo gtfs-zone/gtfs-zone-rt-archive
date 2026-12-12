@@ -76,7 +76,7 @@ def load_gtfs(store: ObjectStore, feed: str, d: date) -> tuple[str, Gtfs] | None
         if data is None:
             log.warning("%s: static log names missing gtfs-%s.zip", feed, sha8)
             return None
-        gtfs = Gtfs(data)
+        gtfs = Gtfs(data, d)
         local = pick_static(log_bytes, local_noon(d, gtfs.tz))
         if local == sha8:
             break
@@ -148,7 +148,9 @@ def build_day(
             },
         )
     coverage = [{"start": iso(a), "end": iso(b)} for a, b in rec.coverage]
-    descriptor = datapackage(name, d, gtfs.agency, coverage, gtfs_key, package.counts)
+    descriptor = datapackage(
+        name, d, gtfs.agency, coverage, gtfs_key, package.counts, rezoned_stops(gtfs)
+    )
     _put(
         tides_store,
         f"{prefix}/datapackage.json",
@@ -166,6 +168,14 @@ def build_day(
     return entry
 
 
+def rezoned_stops(gtfs: Gtfs) -> list[dict[str, str]]:
+    """Stops retimed because their stop_timezone disagrees with their location."""
+    return [
+        {"stop_id": z.stop_id, "stop_timezone": z.declared, "location_timezone": z.true}
+        for z in gtfs.rezoned
+    ]
+
+
 def datapackage(
     name: str,
     d: date,
@@ -173,6 +183,7 @@ def datapackage(
     coverage: list[dict[str, str | None]],
     gtfs_key: str,
     counts: dict[str, int],
+    rezoned: list[dict[str, str]],
 ) -> dict[str, Any]:
     return {
         "profile": f"{TIDES_SPEC}/tides-datapackage-profile.json",
@@ -200,6 +211,7 @@ def datapackage(
             "coverage": coverage,
             "gtfs": f"{BASE_URL}/{gtfs_key}",
             "counts": counts,
+            "rezoned_stops": rezoned,
             "generator": {"name": "gtfs-zone-rt-archive", "version": VERSION},
         },
     }

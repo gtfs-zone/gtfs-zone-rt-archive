@@ -461,6 +461,7 @@ class DayBuilder:
             row["service_date"] = d
         counts = {t: len(rows) for t, rows in tables.items()}
         counts["trips_without_vehicle_locations"] = dropped
+        counts.update(self.gtfs.counts)
         counts.update({f"skipped_{k}": v for k, v in sorted(self.skipped.items())})
         return Package(tables, counts)
 

@@ -78,3 +78,52 @@ def test_pick_static_takes_the_last_check_before_else_the_first_after():
     assert pick_static(log, 250) == "bbbb0000"
     assert pick_static(log, 50) == "aaaa0000"
     assert pick_static(b"", 50) is None
+
+
+# Portland, OR and Vancouver, WA, both on Pacific time.
+PDX = ("PDX", 45.528724, -122.676806, "America/Los_Angeles")
+VAN = ("VAN", 45.628901, -122.686544, "America/Vancouver")
+KEL = ("KEL", 46.142264, -122.913016, "America/Los_Angeles")
+TRAIN_500 = [
+    ("T1", "9:45:00", "9:45:00", "PDX", 1),
+    ("T1", "33:01:00", "33:03:00", "VAN", 2),
+    ("T1", "34:36:00", "34:38:00", "KEL", 3),
+]
+
+
+def test_stop_zoned_against_its_location_is_retimed():
+    g = Gtfs(gtfs_zip(TRAIN_500, stops=[PDX, VAN, KEL]), D)
+    trip = g.trips["T1"]
+    assert [(st.arrival, st.departure) for st in trip.stop_times] == [
+        (seconds("09:45:00"), seconds("09:45:00")),
+        (seconds("10:01:00"), seconds("10:03:00")),
+        (seconds("10:36:00"), seconds("10:38:00")),
+    ]
+    assert not trip.day_jump
+    assert g.counts == {"schedule_retimed_trips": 1, "schedule_day_jump_trips": 0}
+    assert [(z.stop_id, z.declared, z.true) for z in g.rezoned] == [
+        ("VAN", "America/Vancouver", "America/Los_Angeles")
+    ]
+
+
+def test_day_jump_without_a_miszoned_stop_is_kept():
+    stop_times = [
+        ("T1", "08:00:00", "08:00:00", "A", 1),
+        ("T1", "21:00:00", "21:00:00", "B", 2),
+        ("T1", "21:10:00", "21:10:00", "C", 3),
+    ]
+    g = Gtfs(gtfs_zip(stop_times), D)
+    trip = g.trips["T1"]
+    assert trip.day_jump
+    assert trip.stop_times[1].arrival == seconds("21:00:00")
+    assert g.counts == {"schedule_retimed_trips": 0, "schedule_day_jump_trips": 1}
+    assert g.rezoned == []
+
+
+def test_stop_timezone_matching_its_location_changes_nothing():
+    van = (*VAN[:3], "America/Los_Angeles")
+    stop_times = [TRAIN_500[0], ("T1", "10:01:00", "10:03:00", "VAN", 2)]
+    g = Gtfs(gtfs_zip(stop_times, stops=[PDX, van]), D)
+    assert g.trips["T1"].stop_times[1].arrival == seconds("10:01:00")
+    assert g.counts == {"schedule_retimed_trips": 0, "schedule_day_jump_trips": 0}
+    assert g.rezoned == []

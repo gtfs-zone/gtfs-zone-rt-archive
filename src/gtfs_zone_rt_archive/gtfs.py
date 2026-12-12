@@ -5,18 +5,23 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import math
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from functools import cached_property
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from shapely.geometry import LineString, Point
+from tzfpy import get_tz
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+log = logging.getLogger(__name__)
 
 # GTFS route_type to the TIDES trips_performed.route_type label.
 ROUTE_TYPES = {
@@ -34,6 +39,9 @@ ROUTE_TYPES = {
 # A trip instance whose window holds an observation +- this many seconds is
 # preferred over one that merely starts closer to it.
 SLACK = 3600
+DAY = 86400
+# Consecutive stops this far apart mark a trip as having a day jump.
+DAY_JUMP = 12 * 3600
 
 
 def seconds(t: str) -> int | None:
@@ -69,6 +77,8 @@ class Trip:
     block_id: str | None
     stop_times: tuple[StopTime, ...]
     frequency: bool
+    # A day jump between consecutive stops, left as published.
+    day_jump: bool = False
 
     @cached_property
     def line(self) -> TripLine | None:
@@ -142,8 +152,79 @@ def _int(v: str | None) -> int | None:
     return int(v) if v not in (None, "") else None
 
 
+@dataclass(frozen=True)
+class Rezoned:
+    stop_id: str
+    declared: str
+    true: str
+    # Seconds to add to the stop's times: declared minus true UTC offset.
+    shift: int
+
+
+def _offset(zone: str, d: date) -> int | None:
+    try:
+        off = datetime(d.year, d.month, d.day, 12, tzinfo=ZoneInfo(zone)).utcoffset()
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    return int(off.total_seconds()) if off is not None else None
+
+
+def _rezoned(
+    stop_id: str, declared: str, lat: float, lon: float, d: date
+) -> Rezoned | None:
+    """The stop, if its stop_timezone has another UTC offset than the zone at
+    its coordinates on `d`."""
+    true = get_tz(lon, lat)
+    if not true or true.startswith("Etc/") or true == declared:
+        return None
+    declared_off, true_off = _offset(declared, d), _offset(true, d)
+    if declared_off is None or true_off is None or declared_off == true_off:
+        return None
+    return Rezoned(stop_id, declared, true, declared_off - true_off)
+
+
+def _times(st: StopTime) -> list[int]:
+    return [t for t in (st.arrival, st.departure) if t is not None]
+
+
+def _shift(st: StopTime, by: int) -> StopTime:
+    return replace(
+        st,
+        arrival=st.arrival + by if st.arrival is not None else None,
+        departure=st.departure + by if st.departure is not None else None,
+    )
+
+
+def _has_day_jump(sts: list[StopTime]) -> bool:
+    timed = [t for t in (_times(st) for st in sts) if t]
+    return any(min(b) - max(a) >= DAY_JUMP for a, b in pairwise(timed))
+
+
+def _remove_day_jumps(sts: list[StopTime]) -> list[StopTime]:
+    """Take whole days out wherever consecutive stops are a day or more apart."""
+    out: list[StopTime] = []
+    previous: int | None = None
+    back = 0
+    for st in sts:
+        st = _shift(st, -back)
+        times = _times(st)
+        if times and previous is not None:
+            days = (min(times) - previous) // DAY
+            if days > 0:
+                back += days * DAY
+                st = _shift(st, -days * DAY)
+                times = _times(st)
+        if times:
+            previous = max(times)
+        out.append(st)
+    return out
+
+
 class Gtfs:
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, on: date | None = None) -> None:
+        """Load a snapshot; `on` is the service date used for UTC offsets when
+        retiming stops whose stop_timezone disagrees with their location."""
+        on = on or date.today()
         z = zipfile.ZipFile(io.BytesIO(data))
         agencies = list(_rows(z, "agency.txt"))
         self.tz = ZoneInfo(agencies[0]["agency_timezone"])
@@ -152,11 +233,17 @@ class Gtfs:
             r["route_id"]: ROUTE_TYPES.get(r.get("route_type", ""))
             for r in _rows(z, "routes.txt")
         }
-        stops = {
-            r["stop_id"]: (float(r["stop_lat"]), float(r["stop_lon"]))
-            for r in _rows(z, "stops.txt")
-            if r.get("stop_lat") and r.get("stop_lon")
-        }
+        stops: dict[str, tuple[float, float]] = {}
+        shifts: dict[str, Rezoned] = {}
+        for r in _rows(z, "stops.txt"):
+            if not (r.get("stop_lat") and r.get("stop_lon")):
+                continue
+            lat, lon = float(r["stop_lat"]), float(r["stop_lon"])
+            stops[r["stop_id"]] = (lat, lon)
+            if r.get("stop_timezone"):
+                rz = _rezoned(r["stop_id"], r["stop_timezone"], lat, lon, on)
+                if rz is not None:
+                    shifts[rz.stop_id] = rz
         frequency = {r["trip_id"] for r in _rows(z, "frequencies.txt")}
         by_trip: dict[str, list[StopTime]] = {}
         for r in _rows(z, "stop_times.txt"):
@@ -177,11 +264,29 @@ class Gtfs:
             )
         self.trips: dict[str, Trip] = {}
         self._dates: dict[tuple[str, str | None, int], date | None] = {}
+        used: set[str] = set()
+        retimed = jumped = 0
         for r in _rows(z, "trips.txt"):
             sts = by_trip.get(r["trip_id"])
             if not sts:
                 continue
             sts.sort(key=lambda s: s.stop_sequence)
+            day_jump = _has_day_jump(sts)
+            hit = {st.stop_id for st in sts if st.stop_id in shifts}
+            if day_jump and hit:
+                sts = _remove_day_jumps(
+                    [
+                        _shift(st, shifts[st.stop_id].shift)
+                        if st.stop_id in hit
+                        else st
+                        for st in sts
+                    ]
+                )
+                used |= hit
+                retimed += 1
+                day_jump = False
+            elif day_jump:
+                jumped += 1
             self.trips[r["trip_id"]] = Trip(
                 trip_id=r["trip_id"],
                 route_id=r["route_id"],
@@ -190,6 +295,20 @@ class Gtfs:
                 block_id=r.get("block_id") or None,
                 stop_times=tuple(sts),
                 frequency=r["trip_id"] in frequency,
+                day_jump=day_jump,
+            )
+        self.rezoned = [shifts[s] for s in sorted(used)]
+        self.counts = {
+            "schedule_retimed_trips": retimed,
+            "schedule_day_jump_trips": jumped,
+        }
+        if retimed or jumped:
+            log.info(
+                "re-zoned stops %s; retimed %d trips; kept %d trips with day jumps",
+                ", ".join(f"{z.stop_id} {z.declared} -> {z.true}" for z in self.rezoned)
+                or "none",
+                retimed,
+                jumped,
             )
 
     def midnight(self, d: date) -> int:
