@@ -3,7 +3,8 @@
 import json
 from datetime import date
 
-from helpers import gtfs_zip, local
+import pytest
+from helpers import LON_M, gtfs_zip, local
 
 from gtfs_zone_rt_archive.gtfs import Gtfs, pick_static, seconds
 
@@ -127,3 +128,54 @@ def test_stop_timezone_matching_its_location_changes_nothing():
     assert g.trips["T1"].stop_times[1].arrival == seconds("10:01:00")
     assert g.counts == {"schedule_retimed_trips": 0, "schedule_day_jump_trips": 0}
     assert g.rezoned == []
+
+
+# North 0.01 deg at 42 N, in metres.
+LAT_M = 0.01 * 110540
+STEP = 0.01 * LON_M  # A to B, B to C
+
+
+def _trip(stop_ids, shapes=None):
+    times = [
+        ("T1", f"08:{10 * i:02d}:00", f"08:{10 * i:02d}:00", s, i + 1)
+        for i, s in enumerate(stop_ids)
+    ]
+    return Gtfs(gtfs_zip(times, shapes=shapes)).trips["T1"]
+
+
+def test_trip_line_follows_the_shape():
+    # A, a detour north, B, C; listed out of sequence order.
+    pts = [(42.0, -73.80), (42.01, -73.80), (42.01, -73.79), (42.0, -73.79)]
+    pts.append((42.0, -73.78))
+    rows = [("SH1", lat, lon, (i + 1) * 10) for i, (lat, lon) in enumerate(pts)]
+    trip = _trip(["A", "B", "C"], shapes=rows[::-1])
+    line = trip.line
+    assert line.dists == pytest.approx([0, 2 * LAT_M + STEP, 2 * LAT_M + 2 * STEP])
+    _, along, _ = line.fix(0, 42.01, -73.795)
+    assert along == pytest.approx(LAT_M + STEP / 2)
+    # Trips with the same shape and stops share one line.
+    t2 = Gtfs(gtfs_zip(shapes=rows)).trips
+    assert t2["T1"].line is t2["T2"].line
+
+
+def test_trip_line_falls_back_to_the_stops_without_a_shape():
+    # Trips name SH1, but shapes.txt is missing.
+    assert _trip(["A", "B", "C"]).line.dists == pytest.approx([0, STEP, 2 * STEP])
+
+
+def test_loop_shape_keeps_stops_in_order():
+    # A, B, C, back west along 42.01 N and down to A again.
+    pts = [(42.0, -73.80), (42.0, -73.79), (42.0, -73.78), (42.01, -73.78)]
+    pts += [(42.01, -73.80), (42.0, -73.80)]
+    rows = [("SH1", lat, lon, i) for i, (lat, lon) in enumerate(pts)]
+    line = _trip(["A", "B", "C", "A"], shapes=rows).line
+    assert line.dists == pytest.approx([0, STEP, 2 * STEP, 4 * STEP + 2 * LAT_M])
+    assert line.dists[-1] == pytest.approx(line.line.length)
+
+
+def test_out_and_back_shape_keeps_stops_in_order():
+    pts = [(42.0, -73.80), (42.0, -73.79), (42.0, -73.78), (42.0, -73.79)]
+    pts.append((42.0, -73.80))
+    rows = [("SH1", lat, lon, i) for i, (lat, lon) in enumerate(pts)]
+    line = _trip(["A", "B", "C", "B", "A"], shapes=rows).line
+    assert line.dists == pytest.approx([0, STEP, 2 * STEP, 3 * STEP, 4 * STEP])

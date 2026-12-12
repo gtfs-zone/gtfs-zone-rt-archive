@@ -1,4 +1,4 @@
-"""Static GTFS snapshots: which one was live on a date, schedules and stop polylines."""
+"""Static GTFS snapshots: which one was live on a date, schedules and trip paths."""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ import json
 import logging
 import math
 import zipfile
-from dataclasses import dataclass, replace
+from bisect import bisect_right
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from functools import cached_property
 from itertools import pairwise
@@ -42,6 +43,9 @@ SLACK = 3600
 DAY = 86400
 # Consecutive stops this far apart mark a trip as having a day jump.
 DAY_JUMP = 12 * 3600
+# Metres within the closest pass of a shape that an earlier pass may be, and
+# still be taken as the stop's position (out-and-back legs share a road).
+PASS_TOLERANCE = 25
 
 
 def seconds(t: str) -> int | None:
@@ -79,10 +83,15 @@ class Trip:
     frequency: bool
     # A day jump between consecutive stops, left as published.
     day_jump: bool = False
+    shape: Shape | None = field(default=None, compare=False)
 
     @cached_property
     def line(self) -> TripLine | None:
-        return TripLine(self.stop_times) if len(self.stop_times) > 1 else None
+        if len(self.stop_times) < 2:
+            return None
+        if self.shape is not None:
+            return self.shape.line(self.stop_times)
+        return TripLine(self.stop_times)
 
     @cached_property
     def offsets(self) -> list[tuple[int, int]] | None:
@@ -121,17 +130,45 @@ class Trip:
         return {st.stop_sequence: i for i, st in enumerate(self.stop_times)}
 
 
-class TripLine:
-    """A trip's stop polyline in metres, as the delay estimator draws it."""
+class Shape:
+    """A shapes.txt shape, shared by its trips, with their lines by stop pattern."""
 
-    def __init__(self, stops: tuple[StopTime, ...]) -> None:
+    def __init__(self, points: tuple[tuple[float, float], ...]) -> None:
+        self.points = points
+        self._lines: dict[tuple[str, ...], TripLine] = {}
+
+    def line(self, stops: tuple[StopTime, ...]) -> TripLine:
+        key = tuple(s.stop_id for s in stops)
+        if key not in self._lines:
+            self._lines[key] = TripLine(stops, self.points)
+        return self._lines[key]
+
+
+class TripLine:
+    """A trip's path in metres: its shape, else the polyline through its stops."""
+
+    def __init__(
+        self,
+        stops: tuple[StopTime, ...],
+        shape: tuple[tuple[float, float], ...] | None = None,
+    ) -> None:
         self.cos_lat = math.cos(math.radians(stops[0].lat))
         self.xy = [metric(s.lat, s.lon, self.cos_lat) for s in stops]
-        self.line = LineString(self.xy)
-        # project() maps a repeated point to its first occurrence; keep stops ordered.
-        self.dists = [self.line.project(Point(c)) for c in self.xy]
-        for i in range(1, len(self.dists)):
-            self.dists[i] = max(self.dists[i], self.dists[i - 1])
+        path = (
+            [metric(lat, lon, self.cos_lat) for lat, lon in shape]
+            if shape and len(shape) > 1
+            else self.xy
+        )
+        self.line = LineString(path)
+        cum = [0.0]
+        for a, b in pairwise(path):
+            cum.append(cum[-1] + math.dist(a, b))
+        # Each stop is placed on the path after the previous one, so loops and
+        # out-and-back trips keep their order.
+        self.dists: list[float] = []
+        for c in self.xy:
+            prev = self.dists[-1] if self.dists else 0.0
+            self.dists.append(max(prev, _along(path, cum, c, prev)))
 
     def fix(
         self, ts: int, lat: float, lon: float
@@ -139,6 +176,35 @@ class TripLine:
         """(ts, distance along the line, metric xy) of one GPS fix."""
         xy = metric(lat, lon, self.cos_lat)
         return ts, self.line.project(Point(xy)), xy
+
+
+def _along(
+    path: list[tuple[float, float]],
+    cum: list[float],
+    p: tuple[float, float],
+    start: float,
+) -> float:
+    """Distance along `path` of point `p`, at or after `start`.
+
+    Takes the first pass within PASS_TOLERANCE of the closest pass, at its
+    nearest point.
+    """
+    first = min(max(bisect_right(cum, start) - 1, 0), len(path) - 2)
+    passes: list[tuple[float, float]] = []  # (offset, along) per segment
+    for k in range(first, len(path) - 1):
+        (ax, ay), (bx, by) = path[k], path[k + 1]
+        seg = cum[k + 1] - cum[k]
+        t = 0.0
+        if seg > 0:
+            t = ((p[0] - ax) * (bx - ax) + (p[1] - ay) * (by - ay)) / seg**2
+            t = min(max(t, (start - cum[k]) / seg, 0.0), 1.0)
+        x, y = ax + t * (bx - ax), ay + t * (by - ay)
+        passes.append((math.dist(p, (x, y)), cum[k] + t * seg))
+    best = min(o for o, _ in passes)
+    i = next(i for i, (o, _) in enumerate(passes) if o <= best + PASS_TOLERANCE)
+    while i + 1 < len(passes) and passes[i + 1][0] < passes[i][0]:
+        i += 1
+    return passes[i][1]
 
 
 def _rows(z: zipfile.ZipFile, name: str) -> Iterator[dict[str, str]]:
@@ -245,6 +311,22 @@ class Gtfs:
                 if rz is not None:
                     shifts[rz.stop_id] = rz
         frequency = {r["trip_id"] for r in _rows(z, "frequencies.txt")}
+        shape_rows: dict[str, list[tuple[int, float, float]]] = {}
+        for r in _rows(z, "shapes.txt"):
+            try:
+                pt = (
+                    int(r["shape_pt_sequence"]),
+                    float(r["shape_pt_lat"]),
+                    float(r["shape_pt_lon"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            shape_rows.setdefault(r["shape_id"], []).append(pt)
+        shapes = {
+            sid: Shape(tuple((lat, lon) for _, lat, lon in sorted(pts)))
+            for sid, pts in shape_rows.items()
+            if len(pts) > 1
+        }
         by_trip: dict[str, list[StopTime]] = {}
         for r in _rows(z, "stop_times.txt"):
             pos = stops.get(r["stop_id"])
@@ -296,6 +378,7 @@ class Gtfs:
                 stop_times=tuple(sts),
                 frequency=r["trip_id"] in frequency,
                 day_jump=day_jump,
+                shape=shapes.get(r.get("shape_id") or ""),
             )
         self.rezoned = [shifts[s] for s in sorted(used)]
         self.counts = {

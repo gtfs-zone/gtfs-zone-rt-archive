@@ -27,10 +27,11 @@ def csv_text(header, rows):
     return "\n".join([",".join(header), *(",".join(map(str, r)) for r in rows)]) + "\n"
 
 
-def gtfs_zip(stop_times=None, frequencies=None, stops=None):
+def gtfs_zip(stop_times=None, frequencies=None, stops=None, shapes=None):
     """Trip T1 (route R1) A 08:00, B 08:10, C 08:20; T2 a second trip at 09:00.
 
     `stops` replaces STOPS with (stop_id, lat, lon, stop_timezone) rows.
+    `shapes` adds shapes.txt rows (shape_id, lat, lon, sequence); trips use SH1.
     """
     if stop_times is None:
         stop_times = [
@@ -67,6 +68,10 @@ def gtfs_zip(stop_times=None, frequencies=None, stops=None):
             stop_times,
         ),
     }
+    if shapes:
+        files["shapes.txt"] = csv_text(
+            ["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"], shapes
+        )
     if frequencies:
         files["frequencies.txt"] = csv_text(
             ["trip_id", "start_time", "end_time", "headway_secs"], frequencies
