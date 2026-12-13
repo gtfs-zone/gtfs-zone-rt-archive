@@ -45,6 +45,9 @@ _STATUS = {
     _VP.IN_TRANSIT_TO: "In transit to",
 }
 
+# stop_visits.actual_source by Actual.approx
+_SOURCE = {False: "Observed", True: "Interpolated"}
+
 # (predicted arrival, predicted departure, schedule_relationship); all None
 # is a withdrawal.
 State = tuple[int | None, int | None, str | None]
@@ -74,35 +77,61 @@ def _start_date(desc: Any) -> date | None:  # noqa: ANN401 - protobuf message
         return None
 
 
+def _stop_index(trip: Trip, stop_id: str, after: int = -1) -> int | None:
+    """Index of the first stop_time after `after` at `stop_id`."""
+    return next(
+        (
+            i
+            for i in range(after + 1, len(trip.stop_times))
+            if trip.stop_times[i].stop_id == stop_id
+        ),
+        None,
+    )
+
+
+def match_stop(
+    trip: Trip,
+    seq: int | None,
+    stop_id: str,
+    after: int = -1,
+    skipped: Counter[str] | None = None,
+) -> int | None:
+    """Stop index for a stop_sequence and/or stop_id.
+
+    The stop_sequence wins when its stop_time has the same stop_id (or none is
+    given); otherwise the stop_id is searched after `after`. A stop_id not in
+    the trip matches nothing and is counted in `skipped`.
+    """
+    idx = trip.index_of_sequence.get(seq) if seq is not None else None
+    if not stop_id or (idx is not None and trip.stop_times[idx].stop_id == stop_id):
+        return idx
+    found = _stop_index(trip, stop_id, after)
+    if found is None and seq is not None and skipped is not None:
+        skipped["stop_id_mismatch"] += 1
+    return found
+
+
 def predict(
     trip: Trip,
     sched: list[tuple[int, int]],
     tu: Any,  # noqa: ANN401 - protobuf message
+    skipped: Counter[str] | None = None,
 ) -> dict[int, State]:
     """Predicted state per stop index for one TripUpdate.
 
-    StopTimeUpdates match by stop_sequence, else by stop_id after the
-    previous match. Delay-only events become scheduled + delay, and the last
-    delay carries on to later stops until the next update. Stops before the
-    first update get no prediction; NO_DATA clears the carried delay.
+    StopTimeUpdates match by stop_sequence when its stop_id agrees, else by
+    stop_id after the previous match. Delay-only events become scheduled +
+    delay, and the last delay carries on to later stops until the next
+    update. Stops before the first update get no prediction; NO_DATA clears
+    the carried delay.
     """
     if tu.trip.schedule_relationship == _TRIP.CANCELED:
         return {i: (None, None, "Skipped") for i in range(len(sched))}
     by_index: dict[int, Any] = {}
     after = -1
     for stu in tu.stop_time_update:
-        idx = None
-        if stu.HasField("stop_sequence"):
-            idx = trip.index_of_sequence.get(stu.stop_sequence)
-        elif stu.stop_id:
-            idx = next(
-                (
-                    i
-                    for i in range(after + 1, len(trip.stop_times))
-                    if trip.stop_times[i].stop_id == stu.stop_id
-                ),
-                None,
-            )
+        seq = stu.stop_sequence if stu.HasField("stop_sequence") else None
+        idx = match_stop(trip, seq, stu.stop_id, after, skipped)
         if idx is not None and idx not in by_index:
             by_index[idx] = stu
             after = max(after, idx)
@@ -238,7 +267,16 @@ class DayBuilder:
             self.skipped["unknown_trip"] += 1
             return None, None
         start_time = desc.start_time or None
-        d = _start_date(desc) or self.gtfs.service_date(trip, t, start_time)
+        d = _start_date(desc)
+        if d is not None:
+            # Amtrak sends the split date as start_date for sections that
+            # split off mid-route; drop a start_date whose instance is not running.
+            sched = self.gtfs.schedule(trip, d, start_time)
+            if sched is not None and not self.gtfs.in_span(sched, t):
+                self.skipped["start_date_outside_span"] += 1
+                d = None
+        if d is None:
+            d = self.gtfs.service_date(trip, t, start_time)
         if d != self.date:
             return None, d
         key = self.trip_id_performed(trip, start_time)
@@ -277,13 +315,29 @@ class DayBuilder:
                 self.fixed_ts[(vid, ts)] = fixed
                 ts = fixed
             ping_id = f"{vid}:{ts}"
-            if ping_id in self.pings:
-                continue
+            desc = (
+                (vp.trip.trip_id, vp.trip.start_date, vp.trip.start_time)
+                if vp.HasField("trip")
+                else None
+            )
+            old = self.pings.get(ping_id)
+            if old is not None:
+                if old["_desc"] == desc:
+                    continue
+                # A later poll names another trip for this fix: it replaces the ping.
+                self._drop_ping(old, vid, ts)
             perf, d = (
                 self._resolve(vp.trip, ts) if vp.HasField("trip") else (None, None)
             )
             if perf is None and d is None:
                 d = datetime.fromtimestamp(ts, self.gtfs.tz).date()
+            new_key = (
+                self.trip_id_performed(perf.trip, perf.start_time)
+                if perf is not None
+                else None
+            )
+            if old is not None and old.get("_trip") != new_key:
+                self.skipped["ping_trip_conflict"] += 1
             if d != self.date:
                 continue
             pos = vp.position
@@ -300,17 +354,37 @@ class DayBuilder:
                 if vp.HasField("current_status")
                 else None,
                 "stop_id": vp.stop_id or None,
+                "_desc": desc,
             }
             if perf is not None:
-                key = self.trip_id_performed(perf.trip, perf.start_time)
-                row["_trip"] = key
+                row["_trip"] = new_key
                 row["trip_id_scheduled"] = perf.trip.trip_id
                 if vp.HasField("current_stop_sequence"):
-                    idx = perf.trip.index_of_sequence.get(vp.current_stop_sequence)
-                    row["scheduled_stop_sequence"] = vp.current_stop_sequence
+                    idx = match_stop(
+                        perf.trip,
+                        vp.current_stop_sequence,
+                        vp.stop_id,
+                        skipped=self.skipped,
+                    )
+                    row["scheduled_stop_sequence"] = (
+                        perf.trip.stop_times[idx].stop_sequence
+                        if idx is not None
+                        else None
+                    )
                     row["trip_stop_sequence"] = idx + 1 if idx is not None else None
                 perf.fixes[vid][ts] = (pos.latitude, pos.longitude)
             self.pings[ping_id] = row
+
+    def _drop_ping(self, row: dict[str, Any], vid: str, ts: int) -> None:
+        """Remove a ping and its fix on the trip it was assigned to."""
+        del self.pings[row["location_ping_id"]]
+        key = row.get("_trip")
+        if key is None:
+            return
+        fixes = self.trips[key].fixes
+        fixes[vid].pop(ts, None)
+        if not fixes[vid]:
+            del fixes[vid]
 
     def _add_tu(self, msg: FeedMessage, c: float) -> None:
         header_ts = msg.header.timestamp or int(c)
@@ -330,7 +404,7 @@ class DayBuilder:
             if key in seen or ts < perf.last_tu_ts:
                 continue  # a second update for the trip, or an older one
             seen.add(key)
-            states = predict(perf.trip, perf.sched, tu)
+            states = predict(perf.trip, perf.sched, tu, self.skipped)
             for idx in set(perf.last) | set(states):
                 self._emit(perf, idx, ts, states.get(idx, WITHDRAWN), vid)
             perf.last_tu_ts = ts
@@ -409,6 +483,7 @@ class DayBuilder:
                 self._prediction_rows(key, perf, owner, acts)
             )
         for row in sorted(self.pings.values(), key=lambda r: r["location_ping_id"]):
+            row.pop("_desc")
             key = row.pop("_trip", None)
             if key is not None and owners.get(key) == row["vehicle_id"]:
                 row["trip_id_performed"] = key
@@ -417,6 +492,10 @@ class DayBuilder:
             row["service_date"] = d
         counts = {t: len(rows) for t, rows in tables.items()}
         counts["trips_without_vehicle_locations"] = dropped
+        sources = Counter(r["actual_source"] for r in tables["stop_visits"])
+        counts["stop_visits_observed"] = sources["Observed"]
+        counts["stop_visits_interpolated"] = sources["Interpolated"]
+        counts.update(self.gtfs.counts)
         counts.update({f"skipped_{k}": v for k, v in sorted(self.skipped.items())})
         return Package(tables, counts)
 
@@ -469,6 +548,7 @@ class DayBuilder:
                     "actual_arrival_time": iso(a.arrival) if a else None,
                     "actual_departure_time": iso(a.departure) if a else None,
                     "schedule_relationship": "Scheduled",
+                    "actual_source": _SOURCE[a.approx] if a else None,
                 }
             )
         return out

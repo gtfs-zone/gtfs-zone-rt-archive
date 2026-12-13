@@ -72,6 +72,8 @@ def test_a_recorded_day_is_published_and_valid(stores, tmp_path):
     prefix = "tides/f/2026-11-05"
     descriptor = json.loads(_get(tides_store, f"{prefix}/datapackage.json"))
     assert descriptor["gtfs_zone"]["counts"]["trips_performed"] == 1
+    assert descriptor["gtfs_zone"]["counts"]["schedule_retimed_trips"] == 0
+    assert descriptor["gtfs_zone"]["rezoned_stops"] == []
     assert descriptor["gtfs_zone"]["generator"]["name"] == "gtfs-zone-rt-archive"
     gtfs_url = descriptor["gtfs_zone"]["gtfs"]
     assert _get(tides_store, gtfs_url.removeprefix(f"{publish.BASE_URL}/"))

@@ -6,7 +6,8 @@ Records GTFS-realtime feeds and publishes them as
 - The recorder polls each enabled feed and stores raw responses as hourly
   zstd JSONL files in object storage.
 - A daily Dagster job builds one TIDES data package per feed and service day:
-  `trips_performed`, `stop_visits` (actual times from GPS),
+  `trips_performed`, `stop_visits` (actual times from GPS, with
+  `actual_source` telling observed from interpolated),
   `vehicle_locations` and `stop_time_predictions` (the feed's own
   predictions, defined in the
   [gtfs-zone/TIDES](https://github.com/gtfs-zone/TIDES/tree/gtfs-zone/predictions)

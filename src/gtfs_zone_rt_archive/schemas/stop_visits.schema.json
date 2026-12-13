@@ -235,6 +235,17 @@
           "Missing"
         ]
       }
+    },
+    {
+      "name": "actual_source",
+      "type": "string",
+      "description": "How actual_arrival_time and actual_departure_time were derived. `Observed`: from vehicle locations near the stop. `Interpolated`: estimated between vehicle locations on either side of the stop. Empty when there are no actual times.",
+      "constraints": {
+        "enum": [
+          "Observed",
+          "Interpolated"
+        ]
+      }
     }
   ],
   "foreignReferences": [

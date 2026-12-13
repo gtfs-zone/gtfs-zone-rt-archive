@@ -49,12 +49,30 @@ def test_projection_jumps_faster_than_max_speed_are_dropped():
     assert acts[1].approx and acts[1].arrival == 210
 
 
-def test_backwards_projection_does_not_reach_a_stop_early():
-    # The backwards fix holds the vehicle at B - 300 until 90 s.
+def test_leading_far_along_fix_is_dropped():
+    # A fix past C (the previous trip's tail) before the run from A is dropped.
+    acts = actual_times(
+        LINE,
+        _fixes([(0, 2 * B + 100), (300, 0), (330, 10), (400, B - 50), (430, B)]),
+    )
+    assert acts[0].departure == 330
+    assert (acts[1].arrival, acts[1].approx) == (400, False)
+
+
+def test_small_backwards_jitter_is_kept():
+    # 30 m back stays in the run; the crossing uses the jittered fix.
+    acts = actual_times(
+        LINE, _fixes([(0, 0), (60, B - 300), (90, B - 330), (150, B + 270)])
+    )
+    assert acts[1].approx and acts[1].arrival == 123
+
+
+def test_backwards_beyond_jitter_drops_one_side():
+    # 100 m back cannot follow B - 300; the later fix is kept.
     acts = actual_times(
         LINE, _fixes([(0, 0), (60, B - 300), (90, B - 400), (150, B + 300)])
     )
-    assert acts[1].arrival == 120
+    assert acts[1].arrival == 124
 
 
 def test_unreached_stops_are_absent():

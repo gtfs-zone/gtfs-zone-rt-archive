@@ -1,22 +1,28 @@
-"""Static GTFS snapshots: which one was live on a date, schedules and stop polylines."""
+"""Static GTFS snapshots: which one was live on a date, schedules and trip paths."""
 
 from __future__ import annotations
 
 import csv
 import io
 import json
+import logging
 import math
 import zipfile
-from dataclasses import dataclass
+from bisect import bisect_right
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from functools import cached_property
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from shapely.geometry import LineString, Point
+from tzfpy import get_tz
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+log = logging.getLogger(__name__)
 
 # GTFS route_type to the TIDES trips_performed.route_type label.
 ROUTE_TYPES = {
@@ -34,6 +40,12 @@ ROUTE_TYPES = {
 # A trip instance whose window holds an observation +- this many seconds is
 # preferred over one that merely starts closer to it.
 SLACK = 3600
+DAY = 86400
+# Consecutive stops this far apart mark a trip as having a day jump.
+DAY_JUMP = 12 * 3600
+# Metres within the closest pass of a shape that an earlier pass may be, and
+# still be taken as the stop's position (out-and-back legs share a road).
+PASS_TOLERANCE = 25
 
 
 def seconds(t: str) -> int | None:
@@ -69,10 +81,17 @@ class Trip:
     block_id: str | None
     stop_times: tuple[StopTime, ...]
     frequency: bool
+    # A day jump between consecutive stops, left as published.
+    day_jump: bool = False
+    shape: Shape | None = field(default=None, compare=False)
 
     @cached_property
     def line(self) -> TripLine | None:
-        return TripLine(self.stop_times) if len(self.stop_times) > 1 else None
+        if len(self.stop_times) < 2:
+            return None
+        if self.shape is not None:
+            return self.shape.line(self.stop_times)
+        return TripLine(self.stop_times)
 
     @cached_property
     def offsets(self) -> list[tuple[int, int]] | None:
@@ -111,17 +130,45 @@ class Trip:
         return {st.stop_sequence: i for i, st in enumerate(self.stop_times)}
 
 
-class TripLine:
-    """A trip's stop polyline in metres, as the delay estimator draws it."""
+class Shape:
+    """A shapes.txt shape, shared by its trips, with their lines by stop pattern."""
 
-    def __init__(self, stops: tuple[StopTime, ...]) -> None:
+    def __init__(self, points: tuple[tuple[float, float], ...]) -> None:
+        self.points = points
+        self._lines: dict[tuple[str, ...], TripLine] = {}
+
+    def line(self, stops: tuple[StopTime, ...]) -> TripLine:
+        key = tuple(s.stop_id for s in stops)
+        if key not in self._lines:
+            self._lines[key] = TripLine(stops, self.points)
+        return self._lines[key]
+
+
+class TripLine:
+    """A trip's path in metres: its shape, else the polyline through its stops."""
+
+    def __init__(
+        self,
+        stops: tuple[StopTime, ...],
+        shape: tuple[tuple[float, float], ...] | None = None,
+    ) -> None:
         self.cos_lat = math.cos(math.radians(stops[0].lat))
         self.xy = [metric(s.lat, s.lon, self.cos_lat) for s in stops]
-        self.line = LineString(self.xy)
-        # project() maps a repeated point to its first occurrence; keep stops ordered.
-        self.dists = [self.line.project(Point(c)) for c in self.xy]
-        for i in range(1, len(self.dists)):
-            self.dists[i] = max(self.dists[i], self.dists[i - 1])
+        path = (
+            [metric(lat, lon, self.cos_lat) for lat, lon in shape]
+            if shape and len(shape) > 1
+            else self.xy
+        )
+        self.line = LineString(path)
+        cum = [0.0]
+        for a, b in pairwise(path):
+            cum.append(cum[-1] + math.dist(a, b))
+        # Each stop is placed on the path after the previous one, so loops and
+        # out-and-back trips keep their order.
+        self.dists: list[float] = []
+        for c in self.xy:
+            prev = self.dists[-1] if self.dists else 0.0
+            self.dists.append(max(prev, _along(path, cum, c, prev)))
 
     def fix(
         self, ts: int, lat: float, lon: float
@@ -129,6 +176,35 @@ class TripLine:
         """(ts, distance along the line, metric xy) of one GPS fix."""
         xy = metric(lat, lon, self.cos_lat)
         return ts, self.line.project(Point(xy)), xy
+
+
+def _along(
+    path: list[tuple[float, float]],
+    cum: list[float],
+    p: tuple[float, float],
+    start: float,
+) -> float:
+    """Distance along `path` of point `p`, at or after `start`.
+
+    Takes the first pass within PASS_TOLERANCE of the closest pass, at its
+    nearest point.
+    """
+    first = min(max(bisect_right(cum, start) - 1, 0), len(path) - 2)
+    passes: list[tuple[float, float]] = []  # (offset, along) per segment
+    for k in range(first, len(path) - 1):
+        (ax, ay), (bx, by) = path[k], path[k + 1]
+        seg = cum[k + 1] - cum[k]
+        t = 0.0
+        if seg > 0:
+            t = ((p[0] - ax) * (bx - ax) + (p[1] - ay) * (by - ay)) / seg**2
+            t = min(max(t, (start - cum[k]) / seg, 0.0), 1.0)
+        x, y = ax + t * (bx - ax), ay + t * (by - ay)
+        passes.append((math.dist(p, (x, y)), cum[k] + t * seg))
+    best = min(o for o, _ in passes)
+    i = next(i for i, (o, _) in enumerate(passes) if o <= best + PASS_TOLERANCE)
+    while i + 1 < len(passes) and passes[i + 1][0] < passes[i][0]:
+        i += 1
+    return passes[i][1]
 
 
 def _rows(z: zipfile.ZipFile, name: str) -> Iterator[dict[str, str]]:
@@ -142,8 +218,79 @@ def _int(v: str | None) -> int | None:
     return int(v) if v not in (None, "") else None
 
 
+@dataclass(frozen=True)
+class Rezoned:
+    stop_id: str
+    declared: str
+    true: str
+    # Seconds to add to the stop's times: declared minus true UTC offset.
+    shift: int
+
+
+def _offset(zone: str, d: date) -> int | None:
+    try:
+        off = datetime(d.year, d.month, d.day, 12, tzinfo=ZoneInfo(zone)).utcoffset()
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    return int(off.total_seconds()) if off is not None else None
+
+
+def _rezoned(
+    stop_id: str, declared: str, lat: float, lon: float, d: date
+) -> Rezoned | None:
+    """The stop, if its stop_timezone has another UTC offset than the zone at
+    its coordinates on `d`."""
+    true = get_tz(lon, lat)
+    if not true or true.startswith("Etc/") or true == declared:
+        return None
+    declared_off, true_off = _offset(declared, d), _offset(true, d)
+    if declared_off is None or true_off is None or declared_off == true_off:
+        return None
+    return Rezoned(stop_id, declared, true, declared_off - true_off)
+
+
+def _times(st: StopTime) -> list[int]:
+    return [t for t in (st.arrival, st.departure) if t is not None]
+
+
+def _shift(st: StopTime, by: int) -> StopTime:
+    return replace(
+        st,
+        arrival=st.arrival + by if st.arrival is not None else None,
+        departure=st.departure + by if st.departure is not None else None,
+    )
+
+
+def _has_day_jump(sts: list[StopTime]) -> bool:
+    timed = [t for t in (_times(st) for st in sts) if t]
+    return any(min(b) - max(a) >= DAY_JUMP for a, b in pairwise(timed))
+
+
+def _remove_day_jumps(sts: list[StopTime]) -> list[StopTime]:
+    """Take whole days out wherever consecutive stops are a day or more apart."""
+    out: list[StopTime] = []
+    previous: int | None = None
+    back = 0
+    for st in sts:
+        st = _shift(st, -back)
+        times = _times(st)
+        if times and previous is not None:
+            days = (min(times) - previous) // DAY
+            if days > 0:
+                back += days * DAY
+                st = _shift(st, -days * DAY)
+                times = _times(st)
+        if times:
+            previous = max(times)
+        out.append(st)
+    return out
+
+
 class Gtfs:
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes, on: date | None = None) -> None:
+        """Load a snapshot; `on` is the service date used for UTC offsets when
+        retiming stops whose stop_timezone disagrees with their location."""
+        on = on or date.today()
         z = zipfile.ZipFile(io.BytesIO(data))
         agencies = list(_rows(z, "agency.txt"))
         self.tz = ZoneInfo(agencies[0]["agency_timezone"])
@@ -152,12 +299,34 @@ class Gtfs:
             r["route_id"]: ROUTE_TYPES.get(r.get("route_type", ""))
             for r in _rows(z, "routes.txt")
         }
-        stops = {
-            r["stop_id"]: (float(r["stop_lat"]), float(r["stop_lon"]))
-            for r in _rows(z, "stops.txt")
-            if r.get("stop_lat") and r.get("stop_lon")
-        }
+        stops: dict[str, tuple[float, float]] = {}
+        shifts: dict[str, Rezoned] = {}
+        for r in _rows(z, "stops.txt"):
+            if not (r.get("stop_lat") and r.get("stop_lon")):
+                continue
+            lat, lon = float(r["stop_lat"]), float(r["stop_lon"])
+            stops[r["stop_id"]] = (lat, lon)
+            if r.get("stop_timezone"):
+                rz = _rezoned(r["stop_id"], r["stop_timezone"], lat, lon, on)
+                if rz is not None:
+                    shifts[rz.stop_id] = rz
         frequency = {r["trip_id"] for r in _rows(z, "frequencies.txt")}
+        shape_rows: dict[str, list[tuple[int, float, float]]] = {}
+        for r in _rows(z, "shapes.txt"):
+            try:
+                pt = (
+                    int(r["shape_pt_sequence"]),
+                    float(r["shape_pt_lat"]),
+                    float(r["shape_pt_lon"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            shape_rows.setdefault(r["shape_id"], []).append(pt)
+        shapes = {
+            sid: Shape(tuple((lat, lon) for _, lat, lon in sorted(pts)))
+            for sid, pts in shape_rows.items()
+            if len(pts) > 1
+        }
         by_trip: dict[str, list[StopTime]] = {}
         for r in _rows(z, "stop_times.txt"):
             pos = stops.get(r["stop_id"])
@@ -177,11 +346,29 @@ class Gtfs:
             )
         self.trips: dict[str, Trip] = {}
         self._dates: dict[tuple[str, str | None, int], date | None] = {}
+        used: set[str] = set()
+        retimed = jumped = 0
         for r in _rows(z, "trips.txt"):
             sts = by_trip.get(r["trip_id"])
             if not sts:
                 continue
             sts.sort(key=lambda s: s.stop_sequence)
+            day_jump = _has_day_jump(sts)
+            hit = {st.stop_id for st in sts if st.stop_id in shifts}
+            if day_jump and hit:
+                sts = _remove_day_jumps(
+                    [
+                        _shift(st, shifts[st.stop_id].shift)
+                        if st.stop_id in hit
+                        else st
+                        for st in sts
+                    ]
+                )
+                used |= hit
+                retimed += 1
+                day_jump = False
+            elif day_jump:
+                jumped += 1
             self.trips[r["trip_id"]] = Trip(
                 trip_id=r["trip_id"],
                 route_id=r["route_id"],
@@ -190,6 +377,21 @@ class Gtfs:
                 block_id=r.get("block_id") or None,
                 stop_times=tuple(sts),
                 frequency=r["trip_id"] in frequency,
+                day_jump=day_jump,
+                shape=shapes.get(r.get("shape_id") or ""),
+            )
+        self.rezoned = [shifts[s] for s in sorted(used)]
+        self.counts = {
+            "schedule_retimed_trips": retimed,
+            "schedule_day_jump_trips": jumped,
+        }
+        if retimed or jumped:
+            log.info(
+                "re-zoned stops %s; retimed %d trips; kept %d trips with day jumps",
+                ", ".join(f"{z.stop_id} {z.declared} -> {z.true}" for z in self.rezoned)
+                or "none",
+                retimed,
+                jumped,
             )
 
     def midnight(self, d: date) -> int:
@@ -215,6 +417,12 @@ class Gtfs:
             base += start - offsets[0][1]
         return [(base + a, base + dep) for a, dep in offsets]
 
+    @staticmethod
+    def in_span(sched: list[tuple[int, int]], t: float) -> bool:
+        """Whether epoch `t` is within SLACK of a schedule's first departure to
+        last arrival."""
+        return sched[0][1] - SLACK <= t <= sched[-1][0] + SLACK
+
     def service_date(self, trip: Trip, t: float, start_time: str | None) -> date | None:
         """The service date of the instance of `trip` observed at epoch `t`.
 
@@ -236,8 +444,7 @@ class Gtfs:
             sched = self.schedule(trip, d, start_time)
             if sched is None:
                 return None
-            start, end = sched[0][1], sched[-1][0]
-            key = (not (start - SLACK <= t <= end + SLACK), abs(start - t), d)
+            key = (not self.in_span(sched, t), abs(sched[0][1] - t), d)
             if best is None or key < best:
                 best = key
         return best[2] if best else None

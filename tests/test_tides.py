@@ -1,6 +1,7 @@
 """tides: delay propagation, prediction dedup and withdrawal, performed trips."""
 
-from datetime import date
+from collections import Counter
+from datetime import date, timedelta
 
 from google.transit import gtfs_realtime_pb2
 from helpers import gtfs_zip, local, lon_at, tu_message, vp_message
@@ -63,6 +64,58 @@ def test_skipped_and_no_data_stops():
     assert states[0] == (A + 60, A + 60, "Scheduled")
     assert states[1] == (None, None, "Skipped")
     assert 2 not in states
+
+
+def test_stop_sequence_and_stop_id_that_agree_match_by_sequence():
+    def build(tu):
+        tu.stop_time_update.add(stop_sequence=2, stop_id="B").arrival.delay = 60
+
+    states = predict(T1, SCHED, _tu(build))
+    assert 0 not in states
+    assert states[1] == (B + 60, B + 60, "Scheduled")
+
+
+def test_a_stop_sequence_shifted_by_one_matches_by_stop_id():
+    def build(tu):
+        tu.stop_time_update.add(stop_sequence=3, stop_id="B").arrival.delay = 60
+        tu.stop_time_update.add(stop_sequence=4, stop_id="C").arrival.delay = 120
+
+    states = predict(T1, SCHED, _tu(build))
+    assert 0 not in states
+    assert states[1] == (B + 60, B + 60, "Scheduled")
+    assert states[2] == (C + 120, C + 120, "Scheduled")
+
+
+def test_a_stop_id_not_in_the_trip_drops_the_update():
+    skipped = Counter()
+
+    def build(tu):
+        tu.stop_time_update.add(stop_sequence=2, stop_id="X").arrival.delay = 60
+        tu.stop_time_update.add(stop_sequence=4, stop_id="C").arrival.delay = 120
+
+    states = predict(T1, SCHED, _tu(build), skipped)
+    assert 1 not in states
+    assert states[2] == (C + 120, C + 120, "Scheduled")
+    assert skipped["stop_id_mismatch"] == 1
+
+
+def _vp_stop(seq, stop_id):
+    msg = vp_message(A, [("bus1", "T1", SD, lon_at(0), A)])
+    msg.entity[0].vehicle.current_stop_sequence = seq
+    msg.entity[0].vehicle.stop_id = stop_id
+    b = _builder()
+    b.add(Poll(A, msg, None, None))
+    pkg = b.finish()
+    (row,) = pkg.tables["vehicle_locations"]
+    return row["scheduled_stop_sequence"], row["trip_stop_sequence"], pkg.counts
+
+
+def test_vehicle_stop_sequence_is_checked_against_its_stop_id():
+    assert _vp_stop(2, "B")[:2] == (2, 2)
+    assert _vp_stop(3, "B")[:2] == (2, 2)
+    seq, idx, counts = _vp_stop(2, "X")
+    assert (seq, idx) == (None, None)
+    assert counts["skipped_stop_id_mismatch"] == 1
 
 
 def test_canceled_trip_skips_every_stop():
@@ -170,6 +223,19 @@ def test_stop_visits_and_trips_performed_use_the_gps():
     assert all(v["service_date"] == "2026-11-05" for v in visits)
 
 
+def test_stop_visits_record_how_actuals_were_derived():
+    # Fixes 330 m apart: at A, interpolated past B, C never reached.
+    b = _builder()
+    _drive(b, A, B + 300, step=240)
+    pkg = b.finish()
+    visits = pkg.tables["stop_visits"]
+    assert [v["actual_source"] for v in visits] == ["Observed", "Interpolated", None]
+    assert visits[1]["dwell"] is None
+    assert visits[2]["actual_departure_time"] is None
+    assert pkg.counts["stop_visits_observed"] == 1
+    assert pkg.counts["stop_visits_interpolated"] == 1
+
+
 def test_two_vehicles_on_a_trip_the_one_with_more_fixes_owns_it():
     b = _builder()
     _drive(b, A - 60, B, vid="bus1")
@@ -183,13 +249,15 @@ def test_two_vehicles_on_a_trip_the_one_with_more_fixes_owns_it():
 
 def test_trips_of_other_dates_and_without_gps_are_left_out():
     b = _builder()
+    day_before = A - 86400
     b.add(
         _poll(
-            A,
-            [("bus9", "T1", "20261104", lon_at(0), A)],
-            [("T2", SD, [(1, 0)]), ("T1", "20261104", [(1, 0)])],
+            day_before,
+            [("bus9", "T1", "20261104", lon_at(0), day_before)],
+            [("T1", "20261104", [(1, 0)])],
         )
     )
+    b.add(_poll(A, updates=[("T2", SD, [(1, 0)])]))
     pkg = b.finish()
     assert pkg.tables["trips_performed"] == []
     assert pkg.tables["vehicle_locations"] == []
@@ -202,6 +270,19 @@ def test_vehicle_locations_are_deduped_by_vehicle_and_timestamp():
         b.add(_poll(c, [("bus1", "T1", SD, lon_at(0), A)]))
     (ping,) = b.finish().tables["vehicle_locations"]
     assert ping["location_ping_id"] == f"bus1:{A}"
+
+
+def test_a_later_poll_reassigning_a_fix_moves_it_to_the_new_trip():
+    b = _builder()
+    b.add(_poll(A, [("bus1", "T1", SD, lon_at(0), A)]))
+    b.add(_poll(A + 15, [("bus1", "T2", SD, lon_at(0), A)]))
+    pkg = b.finish()
+    (ping,) = pkg.tables["vehicle_locations"]
+    assert ping["trip_id_scheduled"] == "T2"
+    assert ping["trip_id_performed"] == "T2"
+    assert b.trips["T1"].fixes == {}
+    assert [r["trip_id_performed"] for r in pkg.tables["trips_performed"]] == ["T2"]
+    assert pkg.counts["skipped_ping_trip_conflict"] == 1
 
 
 def test_unassigned_fixes_are_kept_on_their_local_date():
@@ -287,3 +368,33 @@ def test_trip_update_timestamps_follow_their_vehicle_fix():
     tu.entity[0].trip_update.timestamp = bad
     b.add(Poll(c, vp_message(c, [("t1", "T1", SD, PACIFIC_LON, bad)]), tu, None))
     assert _predictions(b.finish(), 3) == [(iso(bad + H3), iso(C + 60))]
+
+
+def _desc(start_date=""):
+    desc = gtfs_realtime_pb2.TripDescriptor(trip_id="T1")
+    if start_date:
+        desc.start_date = start_date
+    return desc
+
+
+def test_a_start_date_whose_instance_is_not_running_falls_back():
+    earlier = D - timedelta(days=2)
+    b = DayBuilder(G, earlier, "test")
+    perf, d = b._resolve(_desc(SD), A - 2 * 86400 + 300)
+    assert d == earlier
+    assert perf is not None
+    assert b.skipped["start_date_outside_span"] == 1
+
+
+def test_a_start_date_whose_instance_is_running_is_kept():
+    b = _builder()
+    perf, d = b._resolve(_desc(SD), A + 300)
+    assert d == D
+    assert perf is not None
+    assert not b.skipped
+
+
+def test_without_a_start_date_the_service_date_is_inferred():
+    b = _builder()
+    assert b._resolve(_desc(), A + 300)[1] == D
+    assert not b.skipped
