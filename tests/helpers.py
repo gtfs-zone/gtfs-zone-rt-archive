@@ -27,11 +27,20 @@ def csv_text(header, rows):
     return "\n".join([",".join(header), *(",".join(map(str, r)) for r in rows)]) + "\n"
 
 
-def gtfs_zip(stop_times=None, frequencies=None, stops=None, shapes=None):
+def gtfs_zip(
+    stop_times=None,
+    frequencies=None,
+    stops=None,
+    shapes=None,
+    calendar=None,
+    calendar_dates=None,
+):
     """Trip T1 (route R1) A 08:00, B 08:10, C 08:20; T2 a second trip at 09:00.
 
     `stops` replaces STOPS with (stop_id, lat, lon, stop_timezone) rows.
     `shapes` adds shapes.txt rows (shape_id, lat, lon, sequence); trips use SH1.
+    `calendar` adds calendar.txt rows (service_id, 7 weekday flags, start, end);
+    trips use service S. `calendar_dates` adds (service_id, date, type) rows.
     """
     if stop_times is None:
         stop_times = [
@@ -72,6 +81,26 @@ def gtfs_zip(stop_times=None, frequencies=None, stops=None, shapes=None):
         files["shapes.txt"] = csv_text(
             ["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"], shapes
         )
+    if calendar:
+        files["calendar.txt"] = csv_text(
+            [
+                "service_id",
+                "monday",
+                "tuesday",
+                "wednesday",
+                "thursday",
+                "friday",
+                "saturday",
+                "sunday",
+                "start_date",
+                "end_date",
+            ],
+            calendar,
+        )
+    if calendar_dates:
+        files["calendar_dates.txt"] = csv_text(
+            ["service_id", "date", "exception_type"], calendar_dates
+        )
     if frequencies:
         files["frequencies.txt"] = csv_text(
             ["trip_id", "start_time", "end_time", "headway_secs"], frequencies
@@ -89,18 +118,21 @@ def lon_at(metres):
 
 
 def vp_message(ts, vehicles):
-    """vehicles: [(vehicle_id, trip_id, start_date | None, lon, timestamp)]."""
+    """vehicles: [(vehicle_id, trip_id, start_date | None, lon, timestamp[, lat])].
+
+    The latitude defaults to 42.0.
+    """
     msg = gtfs_realtime_pb2.FeedMessage()
     msg.header.gtfs_realtime_version = "2.0"
     msg.header.timestamp = ts
-    for vid, trip_id, start_date, lon, vts in vehicles:
+    for vid, trip_id, start_date, lon, vts, *lat in vehicles:
         ent = msg.entity.add(id=vid)
         if trip_id:
             ent.vehicle.trip.trip_id = trip_id
             if start_date:
                 ent.vehicle.trip.start_date = start_date
         ent.vehicle.vehicle.id = vid
-        ent.vehicle.position.latitude = 42.0
+        ent.vehicle.position.latitude = lat[0] if lat else 42.0
         ent.vehicle.position.longitude = lon
         ent.vehicle.timestamp = vts
     return msg

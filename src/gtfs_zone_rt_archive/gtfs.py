@@ -84,6 +84,7 @@ class Trip:
     # A day jump between consecutive stops, left as published.
     day_jump: bool = False
     shape: Shape | None = field(default=None, compare=False)
+    service_id: str | None = None
 
     @cached_property
     def line(self) -> TripLine | None:
@@ -214,6 +215,40 @@ def _rows(z: zipfile.ZipFile, name: str) -> Iterator[dict[str, str]]:
         yield from csv.DictReader(io.TextIOWrapper(f, "utf-8-sig"))
 
 
+_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _date(v: str) -> date:
+    return datetime.strptime(v.strip(), "%Y%m%d").date()
+
+
+def _calendar(
+    z: zipfile.ZipFile,
+) -> dict[str, tuple[tuple[bool, ...], date, date]]:
+    """calendar.txt: service_id to (runs by weekday, start date, end date)."""
+    out = {}
+    for r in _rows(z, "calendar.txt"):
+        try:
+            days = tuple(r[k].strip() == "1" for k in _DAYS)
+            out[r["service_id"]] = (days, _date(r["start_date"]), _date(r["end_date"]))
+        except (KeyError, AttributeError, ValueError):
+            continue
+    return out
+
+
+def _calendar_dates(z: zipfile.ZipFile) -> dict[tuple[str, date], bool]:
+    """calendar_dates.txt: (service_id, date) to added (True) or removed."""
+    out = {}
+    for r in _rows(z, "calendar_dates.txt"):
+        try:
+            out[(r["service_id"], _date(r["date"]))] = (
+                r["exception_type"].strip() == "1"
+            )
+        except (KeyError, AttributeError, ValueError):
+            continue
+    return out
+
+
 def _int(v: str | None) -> int | None:
     return int(v) if v not in (None, "") else None
 
@@ -311,6 +346,8 @@ class Gtfs:
                 if rz is not None:
                     shifts[rz.stop_id] = rz
         frequency = {r["trip_id"] for r in _rows(z, "frequencies.txt")}
+        self._calendar = _calendar(z)
+        self._calendar_dates = _calendar_dates(z)
         shape_rows: dict[str, list[tuple[int, float, float]]] = {}
         for r in _rows(z, "shapes.txt"):
             try:
@@ -379,6 +416,7 @@ class Gtfs:
                 frequency=r["trip_id"] in frequency,
                 day_jump=day_jump,
                 shape=shapes.get(r.get("shape_id") or ""),
+                service_id=r.get("service_id") or None,
             )
         self.rezoned = [shifts[s] for s in sorted(used)]
         self.counts = {
@@ -393,6 +431,16 @@ class Gtfs:
                 retimed,
                 jumped,
             )
+
+    def runs(self, trip: Trip, d: date) -> bool | None:
+        """Whether `trip` runs on service date `d`; None without a calendar."""
+        if not (self._calendar or self._calendar_dates) or trip.service_id is None:
+            return None
+        exception = self._calendar_dates.get((trip.service_id, d))
+        if exception is not None:
+            return exception
+        cal = self._calendar.get(trip.service_id)
+        return cal is not None and cal[1] <= d <= cal[2] and cal[0][d.weekday()]
 
     def midnight(self, d: date) -> int:
         """Epoch of GTFS service day `d`'s 00:00:00 (noon minus 12 h)."""
