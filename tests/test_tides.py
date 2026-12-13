@@ -1,7 +1,7 @@
 """tides: delay propagation, prediction dedup and withdrawal, performed trips."""
 
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from google.transit import gtfs_realtime_pb2
 from helpers import gtfs_zip, local, lon_at, tu_message, vp_message
@@ -138,10 +138,11 @@ def _poll(c, vehicles=(), updates=(), resumed_after=None):
     )
 
 
-def _drive(b, start, until, step=30, vid="bus1", trip="T1", updates=None):
-    """One poll every `step` s, the bus moving 830 m per 10 min from A."""
+def _drive(b, start, until, step=30, vid="bus1", trip="T1", updates=None, leaves=A):
+    """One poll every `step` s, the bus moving 830 m per 10 min from A, which
+    it leaves at `leaves`."""
     for c in range(start, until, step):
-        m = (c - A) / 600 * B_M
+        m = (c - leaves) / 600 * B_M
         ups = updates(c) if updates else []
         b.add(_poll(c, [(vid, trip, SD, lon_at(m), c)], ups))
 
@@ -398,3 +399,120 @@ def test_without_a_start_date_the_service_date_is_inferred():
     b = _builder()
     assert b._resolve(_desc(), A + 300)[1] == D
     assert not b.skipped
+
+
+DAILY = [("S", 1, 1, 1, 1, 1, 1, 1, "20260101", "20271231")]
+G_CAL = Gtfs(gtfs_zip(calendar=DAILY))
+A2 = A + 3600  # T2 leaves A at 09:00
+
+
+def _actual(pkg, trip, seq):
+    (v,) = (
+        v
+        for v in pkg.tables["stop_visits"]
+        if v["trip_id_performed"] == trip and v["trip_stop_sequence"] == seq
+    )
+    return v["actual_arrival_time"] or v["actual_departure_time"]
+
+
+def test_a_correctly_tagged_trip_is_unchanged_with_a_calendar():
+    pkgs = []
+    for g in (G, G_CAL):
+        b = DayBuilder(g, D, "test")
+        _drive(b, A - 60, C + 120)
+        pkgs.append(b.finish())
+    plain, cal = pkgs
+    for t in ("trips_performed", "stop_visits", "vehicle_locations"):
+        assert cal.tables[t] == plain.tables[t]
+    assert cal.counts["trips_performed_untagged"] == 0
+
+
+def test_a_trip_run_under_the_previous_trip_tag_is_recovered():
+    b = DayBuilder(G_CAL, D, "test")
+    _drive(b, A - 60, C + 60)
+    # Back to A, then T2 at 09:00, all still tagged T1.
+    for c in range(C + 60, A2 - 120, 30):
+        m = C_M * max(0.0, 1 - (c - C - 60) / 1500)
+        b.add(_poll(c, [("bus1", "T1", SD, lon_at(m), c)]))
+    _drive(b, A2 - 120, A2 + 1260, leaves=A2)
+    pkg = b.finish()
+    trips = {t["trip_id_performed"]: t for t in pkg.tables["trips_performed"]}
+    assert trips.keys() == {"T1", "T2"}
+    assert trips["T2"]["vehicle_id"] == "bus1"
+    assert abs(_ts(_actual(pkg, "T1", 2)) - B) <= 60
+    assert abs(_ts(_actual(pkg, "T2", 2)) - (B + 3600)) <= 60
+    assert pkg.counts["trips_performed_untagged"] == 1
+    at_b2 = next(
+        r
+        for r in pkg.tables["vehicle_locations"]
+        if r["event_timestamp"] == iso(B + 3600)
+    )
+    assert at_b2["trip_id_performed"] == at_b2["trip_id_scheduled"] == "T2"
+    assert at_b2["trip_stop_sequence"] is None
+
+
+def test_two_vehicles_on_a_trip_the_one_that_ran_it_owns_it():
+    b = _builder()
+    for c in range(A - 60, C + 120, 15):
+        # bus1 is tagged T1 but parked 1 km off the route.
+        b.add(_poll(c, [("bus1", "T1", SD, lon_at(B_M), c, 42.01)]))
+    _drive(b, A - 60, C + 120, step=60, vid="bus2")
+    pkg = b.finish()
+    (trip,) = pkg.tables["trips_performed"]
+    assert trip["vehicle_id"] == "bus2"
+    assert all(v["actual_departure_time"] for v in pkg.tables["stop_visits"])
+
+
+# A loop A -> B -> C -> D -> A, 5 min per side: L1 at 08:00, L2 at 08:25.
+LOOP_STOPS = [
+    ("A", 42.0, -73.80, ""),
+    ("B", 42.0, -73.79, ""),
+    ("C", 42.007, -73.79, ""),
+    ("D", 42.007, -73.80, ""),
+]
+CORNERS = [(lat, lon) for _, lat, lon, _ in LOOP_STOPS]
+
+
+def _loop_times(trip, start):
+    hms = [f"08:{start + 5 * i:02d}:00" for i in range(5)]
+    return [
+        (trip, t, t, s, i + 1)
+        for i, (t, s) in enumerate(zip(hms, "ABCDA", strict=True))
+    ]
+
+
+def _on_loop(f):
+    """(lat, lon) a fraction `f` of the way round the loop."""
+    side, part = min(int(f * 4), 3), f * 4 - min(int(f * 4), 3)
+    (la0, lo0), (la1, lo1) = CORNERS[side], CORNERS[(side + 1) % 4]
+    return la0 + part * (la1 - la0), lo0 + part * (lo1 - lo0)
+
+
+def test_laps_of_a_loop_under_one_tag_go_to_their_own_trips():
+    g = Gtfs(
+        gtfs_zip(
+            _loop_times("L1", 0) + _loop_times("L2", 25),
+            stops=LOOP_STOPS,
+            calendar=DAILY,
+        )
+    )
+    b = DayBuilder(g, D, "test")
+    t0, t2 = local("2026-11-05", "08:00:00"), local("2026-11-05", "08:25:00")
+    for c in range(t0 - 120, t2 + 1260, 15):
+        lap = 0 if c < t2 else t2
+        f = min(max((c - (lap or t0)) / 1200, 0.0), 1.0)
+        lat, lon = _on_loop(f)
+        b.add(_poll(c, [("bus1", "L1", SD, lon, c, lat)]))
+    pkg = b.finish()
+    assert {t["trip_id_performed"] for t in pkg.tables["trips_performed"]} == {
+        "L1",
+        "L2",
+    }
+    assert abs(_ts(_actual(pkg, "L1", 5)) - (t0 + 1200)) <= 60
+    assert abs(_ts(_actual(pkg, "L2", 1)) - t2) <= 60
+    assert abs(_ts(_actual(pkg, "L2", 3)) - (t2 + 600)) <= 60
+    assert abs(_ts(_actual(pkg, "L2", 5)) - (t2 + 1200)) <= 60
+
+
+def _ts(s):
+    return int(datetime.fromisoformat(s).timestamp())
