@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.5.0 (2026-12-13)
+
+### Feat
+
+- **tides**: record actual_source on stop_visits
+
+### Fix
+
+- **tides**: keep the latest trip for duplicate vehicle pings
+- **gtfs**: draw trip lines from shapes.txt
+- **gtfs**: retime stops whose stop_timezone disagrees with their location
+- **actuals**: drop out-of-order fixes instead of clamping
+- **tides**: use start_date only inside the trip instance span
+- **tides**: check stop_id before trusting stop_sequence
+
 ## v0.4.0 (2026-11-22)
 
 ### Feat
