@@ -2,7 +2,8 @@
 
 Feed polls to DayBuilder.add() in time order, then finish(). Only trips of
 the builder's service date are kept; a trip is performed when it has at least
-one VehiclePosition fix, and its stop_visits actuals come from that GPS.
+one VehiclePosition fix, or when a vehicle of its route ran it by position and
+schedule, and its stop_visits actuals come from that GPS.
 stop_time_predictions holds a row per change of a stop's predicted times, a
 withdrawal row (null times) when the stop leaves the feed before its actual
 time or the recording has a gap, and delays propagated to later stops with no
@@ -12,6 +13,7 @@ update, as GTFS-RT consumers do.
 from __future__ import annotations
 
 import json
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -44,6 +46,18 @@ _STATUS = {
     _VP.STOPPED_AT: "Stopped at",
     _VP.IN_TRANSIT_TO: "In transit to",
 }
+
+# Seconds before a trip's scheduled start, and after its end (half its
+# duration, at least POST), whose fixes may be the trip's.
+PRE = 600
+POST = 600
+# Seconds a stop's actual may be later than scheduled, or that window's end
+# if later (PRE is the earliest).
+LATE = 3600
+# Seconds two trips of one vehicle may overlap (the terminal between them).
+OVERLAP = 60
+# Stops with actuals a trip no vehicle was tagged with needs.
+MIN_UNTAGGED = 2
 
 # stop_visits.actual_source by Actual.approx
 _SOURCE = {False: "Observed", True: "Interpolated"}
@@ -186,6 +200,10 @@ def _state(row: dict[str, Any]) -> State:
     )
 
 
+def _times(acts: dict[int, Actual]) -> list[int]:
+    return [t for a in acts.values() for t in (a.arrival, a.departure) if t is not None]
+
+
 @dataclass
 class _Performed:
     trip: Trip
@@ -249,6 +267,12 @@ class DayBuilder:
         self.fixed_ts: dict[tuple[str, int], int] = {}
         self.trips: dict[str, _Performed] = {}
         self.pings: dict[str, dict[str, Any]] = {}
+        # vehicle id -> {timestamp: (lat, lon)}, every fix of the date
+        self.fixes: dict[str, dict[int, tuple[float, float]]] = defaultdict(dict)
+        # vehicle id -> route_ids of the trips it was tagged with
+        self.routes: dict[str, set[str]] = defaultdict(set)
+        # vehicle id -> its fix timestamps in order, filled by finish()
+        self._sorted: dict[str, list[int]] = {}
         self.skipped: Counter[str] = Counter()
 
     def trip_id_performed(self, trip: Trip, start_time: str | None) -> str:
@@ -355,8 +379,11 @@ class DayBuilder:
                 else None,
                 "stop_id": vp.stop_id or None,
                 "_desc": desc,
+                "_ts": ts,
             }
+            self.fixes[vid][ts] = (pos.latitude, pos.longitude)
             if perf is not None:
+                self.routes[vid].add(perf.trip.route_id)
                 row["_trip"] = new_key
                 row["trip_id_scheduled"] = perf.trip.trip_id
                 if vp.HasField("current_stop_sequence"):
@@ -459,24 +486,20 @@ class DayBuilder:
     def finish(self) -> Package:
         d = self.date.isoformat()
         tables: dict[str, list[dict[str, Any]]] = {t: [] for t in TABLES}
-        dropped = 0
+        candidates = self._candidates()
+        assigned = self._assign(candidates)
+        dropped = sum(
+            bool(perf.rows) for k, perf in self.trips.items() if k not in assigned
+        )
         owners: dict[str, str] = {}
-        for key, perf in sorted(self.trips.items()):
-            if not perf.fixes:
-                dropped += bool(perf.rows)
-                continue
-            owner = max(perf.fixes, key=lambda v: (len(perf.fixes[v]), v))
+        # vehicle id -> (first, last actual time, trip) of the trips it ran
+        spans: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
+        for key, (owner, acts) in sorted(assigned.items()):
+            perf = self.trips.setdefault(key, candidates[key])
             owners[key] = owner
-            acts: dict[int, Actual] = {}
-            if perf.trip.line is not None:
-                line = perf.trip.line
-                acts = actual_times(
-                    line,
-                    [
-                        line.fix(ts, lat, lon)
-                        for ts, (lat, lon) in perf.fixes[owner].items()
-                    ],
-                )
+            times = _times(acts)
+            if times:
+                spans[owner].append((min(times), max(times), key))
             tables["trips_performed"].append(self._trip_row(key, perf, owner, acts))
             tables["stop_visits"].extend(self._visit_rows(key, perf, owner, acts))
             tables["stop_time_predictions"].extend(
@@ -484,14 +507,25 @@ class DayBuilder:
             )
         for row in sorted(self.pings.values(), key=lambda r: r["location_ping_id"]):
             row.pop("_desc")
-            key = row.pop("_trip", None)
-            if key is not None and owners.get(key) == row["vehicle_id"]:
-                row["trip_id_performed"] = key
+            ts = row.pop("_ts")
+            tagged = row.pop("_trip", None)
+            vid = row["vehicle_id"]
+            hits = [k for lo, hi, k in spans.get(vid, ()) if lo <= ts <= hi]
+            if tagged in hits or (not hits and owners.get(tagged) == vid):
+                row["trip_id_performed"] = tagged
+            elif hits:
+                # Run as another trip than its tag (or untagged).
+                row["trip_id_performed"] = hits[0]
+                row["trip_id_scheduled"] = self.trips[hits[0]].trip.trip_id
+                row["scheduled_stop_sequence"] = row["trip_stop_sequence"] = None
             tables["vehicle_locations"].append(row)
         for row in tables["trips_performed"] + tables["stop_visits"]:
             row["service_date"] = d
         counts = {t: len(rows) for t, rows in tables.items()}
         counts["trips_without_vehicle_locations"] = dropped
+        counts["trips_performed_untagged"] = sum(
+            not self.trips[k].fixes.get(v) for k, v in owners.items()
+        )
         sources = Counter(r["actual_source"] for r in tables["stop_visits"])
         counts["stop_visits_observed"] = sources["Observed"]
         counts["stop_visits_interpolated"] = sources["Interpolated"]
@@ -499,13 +533,110 @@ class DayBuilder:
         counts.update({f"skipped_{k}": v for k, v in sorted(self.skipped.items())})
         return Package(tables, counts)
 
+    def _candidates(self) -> dict[str, _Performed]:
+        """Trips that may have run: those seen in the feed, and the trips of
+        every tagged route that run on the date by the calendar."""
+        out = dict(self.trips)
+        routes = set().union(*self.routes.values())
+        for trip in self.gtfs.trips.values():
+            if (
+                trip.route_id not in routes
+                or trip.frequency
+                or trip.trip_id in out
+                or not self.gtfs.runs(trip, self.date)
+            ):
+                continue
+            sched = self.gtfs.schedule(trip, self.date)
+            if sched is not None:
+                out[trip.trip_id] = _Performed(trip, None, sched)
+        return out
+
+    def _window(self, vid: str, lo: int, hi: int) -> list[tuple[int, float, float]]:
+        """A vehicle's fixes from `lo` to `hi`, as (ts, lat, lon)."""
+        fixes = self.fixes[vid]
+        ts = self._sorted.get(vid)
+        if ts is None:
+            ts = self._sorted[vid] = sorted(fixes)
+        return [(t, *fixes[t]) for t in ts[bisect_left(ts, lo) : bisect_right(ts, hi)]]
+
+    def _assign(
+        self, trips: dict[str, _Performed]
+    ) -> dict[str, tuple[str, dict[int, Actual]]]:
+        """Vehicle and actuals per performed trip.
+
+        Each trip is matched against the fixes, in its schedule window, of
+        every vehicle tagged with it or with a trip of its route; actuals
+        more than PRE early or too late are dropped. Matches by a vehicle
+        tagged with the trip in the window come first, then those with the
+        most actuals, observed actuals and tagged fixes. A vehicle runs one
+        trip at a time: actuals inside its trips taken so far are dropped. A
+        trip with tagged fixes but no match keeps the vehicle with the most
+        of them, without actuals; an untagged match needs MIN_UNTAGGED
+        actuals.
+        """
+        by_route: dict[str, set[str]] = defaultdict(set)
+        for vid, routes in self.routes.items():
+            for route in routes:
+                by_route[route].add(vid)
+        matches = []
+        for key, perf in trips.items():
+            line = perf.trip.line
+            if line is None:
+                continue
+            start, end = perf.sched[0][1], perf.sched[-1][0]
+            post = max((end - start) // 2, POST)
+            late = max(post, LATE)
+            for vid in set(perf.fixes) | by_route[perf.trip.route_id]:
+                fixes = self._window(vid, start - PRE, end + post)
+                acts = {
+                    i: a
+                    for i, a in actual_times(
+                        line, [line.fix(*f) for f in fixes]
+                    ).items()
+                    if -PRE <= a.time - perf.sched[i][a.arrival is None] <= late
+                }
+                own = perf.fixes.get(vid, {})
+                tagged = sum(f[0] in own for f in fixes)
+                if not acts or (not tagged and len(acts) < MIN_UNTAGGED):
+                    continue
+                observed = sum(not a.approx for a in acts.values())
+                score = (tagged > 0, len(acts), observed, tagged)
+                matches.append((score, key, vid, acts))
+        matches.sort(key=lambda m: m[:3], reverse=True)
+        busy: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        out: dict[str, tuple[str, dict[int, Actual]]] = {}
+        for score, key, vid, acts in matches:
+            if key in out:
+                continue
+            # Drop actuals inside the vehicle's trips taken so far.
+            acts = {
+                i: act
+                for i, act in acts.items()
+                if not any(
+                    a < t < b
+                    for t in (act.arrival, act.departure)
+                    if t is not None
+                    for a, b in busy[vid]
+                )
+            }
+            if not acts or (not score[0] and len(acts) < MIN_UNTAGGED):
+                continue
+            times = _times(acts)
+            lo, hi = min(times), max(times)
+            if any(min(hi, b) - max(lo, a) > OVERLAP for a, b in busy[vid]):
+                continue
+            busy[vid].append((lo, hi))
+            out[key] = (vid, acts)
+        for key, perf in trips.items():
+            if key not in out and perf.fixes:
+                out[key] = (max(perf.fixes, key=lambda v: (len(perf.fixes[v]), v)), {})
+        return out
+
     def _trip_row(
         self, key: str, perf: _Performed, owner: str, acts: dict[int, Actual]
     ) -> dict[str, Any]:
         trip, sts = perf.trip, perf.trip.stop_times
-        times = [
-            t for a in acts.values() for t in (a.arrival, a.departure) if t is not None
-        ]
+        times = _times(acts)
         return {
             "trip_id_performed": key,
             "vehicle_id": owner,

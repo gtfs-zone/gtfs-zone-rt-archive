@@ -39,7 +39,10 @@ date. `publish.build_day` picks the GTFS snapshot live at local noon
 (`gtfs.py`), reads the raw hours from local midnight of D to midnight of
 D + build_lag_days + 1 (`raw.py`), feeds the polls to `tides.DayBuilder` and
 uploads the package and `index.json`. Actuals are `actuals.actual_times()`, a
-port of the pollers' scratch `build.py`. Output columns follow the schemas
+port of the pollers' scratch `build.py`, over each vehicle's fixes in a
+trip's schedule window; `DayBuilder._assign` gives each trip the vehicle of
+its route that ran it, tagged or not (untagged trips come from the calendar).
+Output columns follow the schemas
 vendored in `schemas/` from the TIDES fork commit `publish.TIDES_REF`; refresh
 both together.
 

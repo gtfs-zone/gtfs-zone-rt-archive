@@ -23,6 +23,17 @@ def test_schedule_is_relative_to_noon_minus_12h_on_dst_days():
     assert sched[0][1] == local("2026-11-01", "07:00:00")
 
 
+def test_runs_follows_calendar_and_calendar_dates():
+    weekdays = ("S", 1, 1, 1, 1, 1, 0, 0, "20260101", "20261231")
+    g = Gtfs(gtfs_zip(calendar=[weekdays], calendar_dates=[("S", "20261126", 2)]))
+    t1 = g.trips["T1"]
+    assert g.runs(t1, D)  # a Thursday
+    assert not g.runs(t1, date(2026, 11, 7))  # a Saturday
+    assert not g.runs(t1, date(2026, 11, 26))  # removed
+    assert not g.runs(t1, date(2027, 1, 4))  # after end_date
+    assert Gtfs(gtfs_zip()).runs(t1, D) is None
+
+
 def test_blank_times_are_interpolated_by_distance():
     g = Gtfs(
         gtfs_zip(
