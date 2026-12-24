@@ -3,6 +3,7 @@
 Layout: tides/<feed>/<date>/{datapackage.json, <table>.csv} with the CSVs
 stored gzipped (Content-Encoding: gzip), gtfs/<feed>/<sha8>.zip for the
 snapshot a package was built against, and index.json listing every package.
+`replay.py` adds tides/<feed>/<date>/predictions/<variant>.csv and methods.json.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import gzip
 import io
 import json
 import logging
+import random
 import time
 from datetime import date, timedelta
 from importlib.metadata import version
@@ -19,12 +21,15 @@ from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 import obstore
+from obstore.exceptions import AlreadyExistsError, PreconditionError
 
 from gtfs_zone_rt_archive import raw
 from gtfs_zone_rt_archive.gtfs import Gtfs, local_midnight, local_noon, pick_static
 from gtfs_zone_rt_archive.tides import TABLES, DayBuilder, columns, iso
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from obstore.store import ObjectStore
 
     from gtfs_zone_rt_archive.config import Feed
@@ -39,6 +44,13 @@ TIDES_SPEC = f"https://raw.githubusercontent.com/gtfs-zone/TIDES/{TIDES_REF}/spe
 INDEX = "index.json"
 PACKAGE_CACHE = "public, max-age=86400"
 INDEX_CACHE = "public, max-age=600"
+CSV_ATTRIBUTES = {
+    "Content-Type": "text/csv; charset=utf-8",
+    "Content-Encoding": "gzip",
+    "Cache-Control": PACKAGE_CACHE,
+}
+JSON_ATTRIBUTES = {"Content-Type": "application/json", "Cache-Control": INDEX_CACHE}
+INDEX_TRIES = 20
 
 
 def package_prefix(feed: str, d: date) -> str:
@@ -59,7 +71,7 @@ def csv_bytes(table: str, rows: list[dict[str, Any]]) -> bytes:
     return out.getvalue().encode()
 
 
-def _put(store: ObjectStore, key: str, data: bytes, **attributes: str) -> None:
+def put(store: ObjectStore, key: str, data: bytes, **attributes: str) -> None:
     obstore.put(store, key, data, use_multipart=False, attributes=attributes)
 
 
@@ -131,30 +143,29 @@ def build_day(
     if raw.get_bytes(tides_store, gtfs_key) is None:
         data = raw.static_zip(raw_store, name, sha8)
         assert data is not None
-        _put(
+        put(
             tides_store,
             gtfs_key,
             data,
             **{"Content-Type": "application/zip", "Cache-Control": PACKAGE_CACHE},
         )
 
+    # Before the first upload, so that a build that dies halfway leaves no
+    # variant listed next to tables it was not replayed from.
+    unlist_variants(tides_store, name, d)
     prefix = package_prefix(name, d)
     for table in TABLES:
-        _put(
+        put(
             tides_store,
             f"{prefix}/{table}.csv",
             gzip.compress(csv_bytes(table, package.tables[table]), mtime=0),
-            **{
-                "Content-Type": "text/csv; charset=utf-8",
-                "Content-Encoding": "gzip",
-                "Cache-Control": PACKAGE_CACHE,
-            },
+            **CSV_ATTRIBUTES,
         )
     coverage = [{"start": iso(a), "end": iso(b)} for a, b in rec.coverage]
     descriptor = datapackage(
         name, d, gtfs.agency, coverage, gtfs_key, package.counts, rezoned_stops(gtfs)
     )
-    _put(
+    put(
         tides_store,
         f"{prefix}/datapackage.json",
         json.dumps(descriptor, indent=1).encode(),
@@ -225,6 +236,43 @@ def read_index(store: ObjectStore) -> dict[str, Any]:
     return json.loads(data) if data else {"feeds": {}}
 
 
+def edit_index(store: ObjectStore, edit: Callable[[dict[str, Any]], bool]) -> None:
+    """Apply `edit` to index.json without losing anyone else's edit.
+
+    `edit` changes the index in place and returns whether it did. The write is
+    conditional on the index still being the one read; otherwise `edit` runs
+    again on the newer one, so it must depend on nothing but its argument.
+    """
+    for attempt in range(INDEX_TRIES):
+        try:
+            found = obstore.get(store, INDEX)
+        except FileNotFoundError:
+            index: dict[str, Any] = {"feeds": {}}
+            mode: Any = "create"
+        else:
+            index = json.loads(bytes(found.bytes()))
+            mode = {"e_tag": found.meta["e_tag"]}
+        if not edit(index):
+            return
+        index["feeds"] = dict(sorted(index["feeds"].items()))
+        index["generated"] = iso(time.time())
+        try:
+            obstore.put(
+                store,
+                INDEX,
+                json.dumps(index, separators=(",", ":")).encode(),
+                mode=mode,
+                use_multipart=False,
+                attributes=JSON_ATTRIBUTES,
+            )
+        except (AlreadyExistsError, PreconditionError):
+            log.info("%s changed while editing it, try %d", INDEX, attempt + 1)
+            time.sleep(random.uniform(0, min(2.0, 0.05 * 2**attempt)))
+        else:
+            return
+    raise RuntimeError(f"{INDEX} kept changing, gave up after {INDEX_TRIES} tries")
+
+
 def update_index(
     store: ObjectStore,
     name: str,
@@ -234,24 +282,39 @@ def update_index(
 ) -> None:
     """Set (or with None remove) one date of index.json.
 
-    Read-modify-write: safe because the Dagster instance runs one run at a time.
+    The new entry lists no variants: they were replayed from the package that
+    this one replaces.
     """
-    index = read_index(store)
-    feed = index["feeds"].setdefault(name, {"producer": producer, "dates": {}})
-    feed["producer"] = producer
-    if entry is None:
-        feed["dates"].pop(d.isoformat(), None)
-    else:
-        feed["dates"][d.isoformat()] = entry
-    feed["dates"] = dict(sorted(feed["dates"].items()))
-    index["feeds"] = dict(sorted(index["feeds"].items()))
-    index["generated"] = iso(time.time())
-    _put(
-        store,
-        INDEX,
-        json.dumps(index, separators=(",", ":")).encode(),
-        **{"Content-Type": "application/json", "Cache-Control": INDEX_CACHE},
-    )
+
+    def edit(index: dict[str, Any]) -> bool:
+        feed = index["feeds"].setdefault(name, {"producer": producer, "dates": {}})
+        feed["producer"] = producer
+        if entry is None:
+            feed["dates"].pop(d.isoformat(), None)
+        else:
+            feed["dates"][d.isoformat()] = dict(entry)
+        feed["dates"] = dict(sorted(feed["dates"].items()))
+        return True
+
+    edit_index(store, edit)
+
+
+def unlist_variants(
+    store: ObjectStore, name: str, d: date, variant_id: str | None = None
+) -> None:
+    """Take one variant, or all, off a date of index.json."""
+
+    def edit(index: dict[str, Any]) -> bool:
+        day = index["feeds"].get(name, {}).get("dates", {}).get(d.isoformat(), {})
+        variants = day.get("variants", {})
+        gone = [v for v in variants if variant_id in (None, v)]
+        for v in gone:
+            del variants[v]
+        if gone and not variants:
+            del day["variants"]
+        return bool(gone)
+
+    edit_index(store, edit)
 
 
 def _unpublish(store: ObjectStore, name: str, d: date) -> None:

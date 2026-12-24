@@ -11,7 +11,7 @@ accuracy.rt.gtfs.zone).
   `rt-archive`.
 - **TIDES build**: Dagster code location in feed-catalog's Dagster instance,
   one daily partition per feed, writing to the public R2 bucket served at
-  `rt-archive.gtfs.zone`.
+  `rt-archive.gtfs.zone`. One more asset per prediction variant replays the day.
 - **Handoff format**: TIDES CSV plus the `stop_time_predictions` table from
   the `gtfs-zone/predictions` branch of
   [gtfs-zone/TIDES](https://github.com/gtfs-zone/TIDES).
@@ -46,6 +46,21 @@ its route that ran it, tagged or not (untagged trips come from the calendar).
 Output columns follow the schemas
 vendored in `schemas/` from the TIDES fork commit `publish.TIDES_REF`; refresh
 both together.
+
+## Replay
+
+`replay.py` runs one variant of gtfs-zone-infra's `methods.yaml` over a published
+day, reading only the public bucket, and adds it to the day's `index.json` entry.
+The methods and the engine are in gtfs-zone-rt-delay-estimator, pinned by tag in
+`pyproject.toml`; a variant whose method the pinned version lacks stops the code
+location from loading.
+
+- Every write of `index.json` goes through `publish.edit_index`, a conditional put
+  that retries, so concurrent steps and runs keep each other's entries.
+- `build_day` takes the day's variants off the index before its first upload. A
+  replay lists its variant only if the package is still the one it read.
+- Runs execute in the code server pod, one step at a time (`executor` in
+  `definitions.py`), so a step may use what is left of that pod's memory limit.
 
 ## Conventions
 
