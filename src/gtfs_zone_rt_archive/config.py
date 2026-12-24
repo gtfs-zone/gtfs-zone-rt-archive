@@ -31,6 +31,8 @@ class Feed(BaseModel):
     static: str = Field(pattern=r"^https?://")
     vehicle_positions: str = Field(pattern=r"^https?://")
     trip_updates: str = Field(pattern=r"^https?://")
+    # The feed's id in feed-catalog, published as feedId in index.json.
+    feed_id: str | None = Field(default=None, min_length=1)
     service_alerts: str | None = Field(default=None, pattern=r"^https?://")
     poll: int = Field(default=15, ge=5, le=300)
     build_lag_days: int = Field(default=1, ge=1, le=7)

@@ -49,8 +49,17 @@ uv run --with dagster-webserver==1.13.24 dagster dev -m gtfs_zone_rt_archive.pip
 | `GATUS_URL`, `GATUS_ENDPOINT_KEY`, `GATUS_TOKEN` | unset | publish heartbeat |
 
 Public layout: `tides/<feed>/<date>/{datapackage.json, <table>.csv}` (CSVs
-gzipped with `Content-Encoding: gzip`), `gtfs/<feed>/<sha8>.zip` and
-`index.json`.
+gzipped with `Content-Encoding: gzip`), `gtfs/<feed>/<sha8>.zip`,
+`index.json` and `dataset.json`.
+
+- `index.json`: per feed, `producer`, `feedId` (the feed's id in feed-catalog,
+  from `feed_id` in `feeds.yaml`; absent when unset) and `dates` with each
+  package's counts and coverage. A changed `feed_id` shows after the feed's
+  next build.
+- `dataset.json`: the bucket's description of itself for
+  <https://gtfs.zone/data/>: dataset `rt-archive` with `modified`, `index`,
+  `files` (`index.json` with its size and sha256) and `source`. Written last
+  in each publish.
 
 ## License
 

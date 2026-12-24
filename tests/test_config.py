@@ -15,6 +15,7 @@ feeds:
     trip_updates: http://gtfs-api:8000/amtrak/trip_updates.pb
     service_alerts: http://gtfs-api:8000/amtrak/service_alerts.pb
     build_lag_days: 3
+    feed_id: f-b0bcbdad17
     vp_eastern_wall_clock_until: 2026-11-13T20:00:00Z
     upstream:
       route_a:
@@ -44,6 +45,7 @@ def test_defaults_and_overrides(tmp_path):
     assert (suntran.poll, suntran.build_lag_days) == (30, 1)
     assert amtrak.vp_eastern_wall_clock_until.timestamp() == 1794600000
     assert suntran.vp_eastern_wall_clock_until is None
+    assert (amtrak.feed_id, suntran.feed_id) == ("f-b0bcbdad17", None)
 
 
 def test_upstream_urls_and_headers(tmp_path):
