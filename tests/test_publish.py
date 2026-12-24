@@ -1,8 +1,10 @@
 """publish: a recorded day end to end, validated against the TIDES schemas."""
 
+import csv
 import gzip
+import io
 import json
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import jsonschema
@@ -13,9 +15,8 @@ from helpers import (
     gtfs_zip,
     local,
     lon_at,
-    put_segment,
+    put_polls,
     put_static,
-    raw_lines,
     tu_message,
     vp_message,
 )
@@ -46,15 +47,13 @@ def stores():
     put_static(raw_store, "f", data, local("2026-11-04", "20:00:00"))
     line = Gtfs(data).trips["T1"].line
     a = local("2026-11-05", "08:00:00")
-    by_hour: dict[str, list] = {}
+    polls = []
     for c in range(a - 120, a + 1500, 15):
         m = max(0.0, (c - a) / 600 * line.dists[1])
         vp = vp_message(c, [("bus1", "T1", SD, lon_at(m), c)])
         tu = tu_message(c, [("T1", SD, [(2, 60 if c < a + 300 else 90)])])
-        hour = publish.iso(c)[:13].replace("T", "/")
-        by_hour.setdefault(hour, []).extend(raw_lines(c, vp, tu))
-    for hour, lines in by_hour.items():
-        put_segment(raw_store, "f", f"{hour}.jsonl.zst", lines)
+        polls.append((c, vp, tu))
+    put_polls(raw_store, "f", polls)
     return raw_store, tides_store
 
 
@@ -123,3 +122,57 @@ def test_a_day_without_recording_removes_its_package(stores):
     assert keys == []
     index = json.loads(_get(tides_store, "index.json"))
     assert index["feeds"]["f"]["dates"] == {}
+
+
+def test_trips_before_midnight_when_the_clocks_go_forward_are_built():
+    # 00:05:00 on 2027-03-14 is 23:05 the evening before.
+    raw_store, tides_store = MemoryStore(), MemoryStore()
+    times = [("00:05:00", "A", 1), ("00:15:00", "B", 2), ("00:25:00", "C", 3)]
+    data = gtfs_zip([("T1", t, t, stop, seq) for t, stop, seq in times])
+    a = local("2027-03-13", "23:05:00")
+    put_static(raw_store, "f", data, a - 3600)
+    line = Gtfs(data).trips["T1"].line
+    polls = []
+    for c in range(a - 60, a + 1260, 15):
+        m = max(0.0, (c - a) / 600 * line.dists[1])
+        vp = vp_message(c, [("bus1", "T1", "20270314", lon_at(m), c)])
+        polls.append((c, vp, tu_message(c, [("T1", "20270314", [(2, 0)])])))
+    put_polls(raw_store, "f", polls)
+    publish.build_day(raw_store, tides_store, "f", FEED, date(2027, 3, 14))
+    text = gzip.decompress(_get(tides_store, "tides/f/2027-03-14/stop_visits.csv"))
+    visits = list(csv.DictReader(io.StringIO(text.decode())))
+    assert [r["schedule_departure_time"] for r in visits] == [
+        publish.iso(a + s) for s in (0, 600, 1200)
+    ]
+    assert all(r["actual_departure_time"] for r in visits)
+
+
+def test_untagged_fixes_after_midnight_when_the_clocks_go_back_are_kept():
+    raw_store, tides_store = MemoryStore(), MemoryStore()
+    c = local("2026-11-01", "00:30:00")
+    put_static(raw_store, "f", gtfs_zip(), c - 3600)
+    put_polls(
+        raw_store,
+        "f",
+        [(c, vp_message(c, [("bus1", None, None, lon_at(0), c)]), tu_message(c, []))],
+    )
+    publish.build_day(raw_store, tides_store, "f", FEED, date(2026, 11, 1))
+    key = "tides/f/2026-11-01/vehicle_locations.csv"
+    text = gzip.decompress(_get(tides_store, key)).decode()
+    [ping] = csv.DictReader(io.StringIO(text))
+    assert ping["event_timestamp"] == publish.iso(c)
+
+
+@pytest.mark.parametrize(("day", "hours"), [("2026-11-01", 25), ("2027-03-14", 23)])
+def test_coverage_is_of_the_calendar_day_on_clock_changes(day, hours):
+    raw_store, tides_store = MemoryStore(), MemoryStore()
+    a = local(day, "00:00:00")
+    put_static(raw_store, "f", gtfs_zip(), a - 3600)
+    end = a + hours * 3600
+    assert end == local(date.fromisoformat(day) + timedelta(days=1), "00:00:00")
+    polls = [(c, vp_message(c, []), tu_message(c, [])) for c in range(a, end + 1, 60)]
+    put_polls(raw_store, "f", polls)
+    entry = publish.build_day(
+        raw_store, tides_store, "f", FEED, date.fromisoformat(day)
+    )
+    assert entry["coverage"] == 1.0

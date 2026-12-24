@@ -36,7 +36,8 @@ format is in the `store.py` docstring.
 
 `pipeline/definitions.py` partitions `tides_package` by feed and service
 date. `publish.build_day` picks the GTFS snapshot live at local noon
-(`gtfs.py`), reads the raw hours from local midnight of D to midnight of
+(`gtfs.py`), reads the raw hours from local midnight of D (or the service
+day's start, noon minus 12 h, when that is earlier) to midnight of
 D + build_lag_days + 1 (`raw.py`), feeds the polls to `tides.DayBuilder` and
 uploads the package and `index.json`. Actuals are `actuals.actual_times()`, a
 port of the pollers' scratch `build.py`, over each vehicle's fixes in a
