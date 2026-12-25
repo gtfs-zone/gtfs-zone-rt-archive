@@ -581,7 +581,7 @@ wheels = [
 
 [[package]]
 name = "gtfs-zone-rt-archive"
-version = "0.5.0"
+version = "0.6.0"
 source = { editable = "." }
 dependencies = [
     { name = "dagster" },
