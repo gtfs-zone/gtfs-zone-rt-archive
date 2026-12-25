@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo
 import obstore
 
 from gtfs_zone_rt_archive import raw
-from gtfs_zone_rt_archive.gtfs import Gtfs, local_noon, pick_static
+from gtfs_zone_rt_archive.gtfs import Gtfs, local_midnight, local_noon, pick_static
 from gtfs_zone_rt_archive.tides import TABLES, DayBuilder, columns, iso
 
 if TYPE_CHECKING:
@@ -103,8 +103,11 @@ def build_day(
         _unpublish(tides_store, name, d)
         return None
     sha8, gtfs = loaded
-    start = gtfs.midnight(d)
-    end = gtfs.midnight(d + timedelta(days=feed.build_lag_days + 1))
+    midnight = local_midnight(d, gtfs.tz)
+    # When the clocks go forward the first trips run before local midnight. When
+    # they go back, untagged fixes from local midnight on are still the day's.
+    start = min(midnight, gtfs.service_day_start(d))
+    end = local_midnight(d + timedelta(days=feed.build_lag_days + 1), gtfs.tz)
     rec = raw.Recording(raw_store, name, start, end)
     until = feed.vp_eastern_wall_clock_until
     builder = DayBuilder(
@@ -157,7 +160,7 @@ def build_day(
         json.dumps(descriptor, indent=1).encode(),
         **{"Content-Type": "application/json", "Cache-Control": PACKAGE_CACHE},
     )
-    day = (gtfs.midnight(d), gtfs.midnight(d + timedelta(days=1)))
+    day = (midnight, local_midnight(d + timedelta(days=1), gtfs.tz))
     covered = sum(max(0.0, min(b, day[1]) - max(a, day[0])) for a, b in rec.coverage)
     entry = {
         "trips": package.counts["trips_performed"],

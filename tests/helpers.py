@@ -12,6 +12,8 @@ import obstore
 import zstandard
 from google.transit import gtfs_realtime_pb2
 
+from gtfs_zone_rt_archive.tides import iso
+
 TZ = ZoneInfo("America/New_York")
 # Three stops 0.01 deg of longitude apart (about 830 m) at 42 N.
 STOPS = [("A", 42.0, -73.80), ("B", 42.0, -73.79), ("C", 42.0, -73.78)]
@@ -181,6 +183,16 @@ def put_segment(store, feed, key_name, lines):
     obstore.put(
         store, f"raw/{feed}/{key_name}", zstandard.ZstdCompressor().compress(text)
     )
+
+
+def put_polls(store, feed, polls):
+    """Store (time, vehicle positions, trip updates) polls as hourly segments."""
+    by_hour = {}
+    for c, vp, tu in polls:
+        hour = iso(c)[:13].replace("T", "/")
+        by_hour.setdefault(hour, []).extend(raw_lines(c, vp, tu))
+    for hour, lines in by_hour.items():
+        put_segment(store, feed, f"{hour}.jsonl.zst", lines)
 
 
 def put_static(store, feed, data, t):

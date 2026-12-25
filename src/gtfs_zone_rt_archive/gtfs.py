@@ -49,7 +49,7 @@ PASS_TOLERANCE = 25
 
 
 def seconds(t: str) -> int | None:
-    """GTFS HH:MM:SS (hours may pass 24) to seconds after midnight."""
+    """GTFS HH:MM:SS (hours may pass 24) to seconds after `service_day_start`."""
     if not t:
         return None
     h, m, s = t.strip().split(":")
@@ -442,10 +442,12 @@ class Gtfs:
         cal = self._calendar.get(trip.service_id)
         return cal is not None and cal[1] <= d <= cal[2] and cal[0][d.weekday()]
 
-    def midnight(self, d: date) -> int:
-        """Epoch of GTFS service day `d`'s 00:00:00 (noon minus 12 h)."""
-        noon = datetime(d.year, d.month, d.day, 12, tzinfo=self.tz)
-        return int((noon - timedelta(hours=12)).timestamp())
+    def service_day_start(self, d: date) -> int:
+        """Epoch that GTFS times of service day `d` count from: noon minus 12 h.
+
+        An hour off local midnight on the days the clocks change.
+        """
+        return int(local_noon(d, self.tz)) - DAY // 2
 
     def schedule(
         self, trip: Trip, d: date, start_time: str | None = None
@@ -457,7 +459,7 @@ class Gtfs:
         offsets = trip.offsets
         if offsets is None:
             return None
-        base = self.midnight(d)
+        base = self.service_day_start(d)
         if trip.frequency:
             start = seconds(start_time or "")
             if start is None:
@@ -518,3 +520,8 @@ def pick_static(static_log: bytes, at: float) -> str | None:
 
 def local_noon(d: date, tz: ZoneInfo) -> float:
     return datetime(d.year, d.month, d.day, 12, tzinfo=tz).timestamp()
+
+
+def local_midnight(d: date, tz: ZoneInfo) -> int:
+    """Where calendar day `d` begins on the local clock."""
+    return int(datetime(d.year, d.month, d.day, tzinfo=tz).timestamp())

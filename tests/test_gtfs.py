@@ -6,7 +6,7 @@ from datetime import date
 import pytest
 from helpers import LON_M, gtfs_zip, local
 
-from gtfs_zone_rt_archive.gtfs import Gtfs, pick_static, seconds
+from gtfs_zone_rt_archive.gtfs import Gtfs, local_midnight, pick_static, seconds
 
 D = date(2026, 11, 5)
 
@@ -16,11 +16,18 @@ def test_seconds_allows_hours_past_24():
     assert seconds("") is None
 
 
-def test_schedule_is_relative_to_noon_minus_12h_on_dst_days():
+@pytest.mark.parametrize(
+    ("day", "hours_after_midnight"),
+    [("2026-11-01", 1), ("2026-11-05", 0), ("2027-03-14", -1)],
+)
+def test_schedule_counts_from_noon_minus_12h(day, hours_after_midnight):
     g = Gtfs(gtfs_zip())
-    # 2026-11-01 is the US fall-back day: 08:00 is 9 h after noon - 12 h.
-    sched = g.schedule(g.trips["T1"], date(2026, 11, 1))
-    assert sched[0][1] == local("2026-11-01", "07:00:00")
+    d = date.fromisoformat(day)
+    start = g.service_day_start(d)
+    assert start == local(day, "12:00:00") - 12 * 3600
+    assert start - local_midnight(d, g.tz) == hours_after_midnight * 3600
+    # After the change, so 08:00:00 in the timetable is 08:00 on the clock.
+    assert g.schedule(g.trips["T1"], d)[0][1] == local(day, "08:00:00")
 
 
 def test_runs_follows_calendar_and_calendar_dates():
