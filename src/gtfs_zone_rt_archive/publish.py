@@ -40,6 +40,7 @@ TIDES_REF = "867222a07c9d570c0f0e05eea42caea066e1b366"
 TIDES_SPEC = f"https://raw.githubusercontent.com/gtfs-zone/TIDES/{TIDES_REF}/spec"
 INDEX = "index.json"
 DATASET = "dataset.json"
+DATASET_SCHEMA = "https://gtfs.zone/data/dataset.schema.json"
 SOURCE_URL = "https://github.com/gtfs-zone/gtfs-zone-rt-archive"
 PACKAGE_CACHE = "public, max-age=86400"
 INDEX_CACHE = "public, max-age=600"
@@ -259,12 +260,13 @@ def update_index(
 
 
 def dataset(index: bytes, modified: str) -> dict[str, Any]:
-    """The bucket's description of itself.
+    """The bucket's description of itself (https://gtfs.zone/data/format/).
 
     It carries no feed_url, since package paths use this archive's feed names,
     and no license, since each feed keeps its publisher's terms.
     """
     return {
+        "$schema": DATASET_SCHEMA,
         "version": 1,
         "datasets": [
             {

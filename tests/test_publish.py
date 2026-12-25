@@ -143,7 +143,10 @@ def test_dataset_describes_the_index(stores):
     publish.build_day(raw_store, tides_store, "f", FEED, D)
     index = _get(tides_store, "index.json")
     # No feed_url, license or attribution: unknown keys are omitted, never null.
-    assert json.loads(_get(tides_store, "dataset.json")) == {
+    descriptor = json.loads(_get(tides_store, "dataset.json"))
+    assert next(iter(descriptor)) == "$schema"
+    assert descriptor == {
+        "$schema": "https://gtfs.zone/data/dataset.schema.json",
         "version": 1,
         "datasets": [
             {

@@ -59,7 +59,8 @@ gzipped with `Content-Encoding: gzip`), `gtfs/<feed>/<sha8>.zip`,
 - `dataset.json`: the bucket's description of itself for
   <https://gtfs.zone/data/>: dataset `rt-archive` with `modified`, `index`,
   `files` (`index.json` with its size and sha256) and `source`. Written last
-  in each publish.
+  in each publish. The format is documented at
+  <https://gtfs.zone/data/format/>; `$schema` names its JSON Schema.
 
 ## License
 
