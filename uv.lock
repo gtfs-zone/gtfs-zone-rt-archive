@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.13"
 
 [[package]]
@@ -587,6 +587,7 @@ dependencies = [
     { name = "dagster" },
     { name = "dagster-postgres" },
     { name = "gtfs-realtime-bindings" },
+    { name = "gtfs-zone-rt-delay-estimator" },
     { name = "httpx" },
     { name = "obstore" },
     { name = "pydantic" },
@@ -612,6 +613,7 @@ requires-dist = [
     { name = "dagster", specifier = "==1.13.24" },
     { name = "dagster-postgres", specifier = "==0.29.24" },
     { name = "gtfs-realtime-bindings", specifier = ">=1.0" },
+    { name = "gtfs-zone-rt-delay-estimator", git = "https://github.com/gtfs-zone/gtfs-zone-rt-delay-estimator.git?tag=v0.5.0" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "obstore", specifier = ">=0.12" },
     { name = "pydantic", specifier = ">=2.12" },
@@ -630,6 +632,16 @@ dev = [
     { name = "pytest" },
     { name = "ruff" },
     { name = "vulture", specifier = ">=2.16" },
+]
+
+[[package]]
+name = "gtfs-zone-rt-delay-estimator"
+version = "0.5.0"
+source = { git = "https://github.com/gtfs-zone/gtfs-zone-rt-delay-estimator.git?tag=v0.5.0#5dc0229e4ba02d96a1d0715a661fbfcee6cba6bb" }
+dependencies = [
+    { name = "pydantic" },
+    { name = "pyyaml" },
+    { name = "tzdata" },
 ]
 
 [[package]]
