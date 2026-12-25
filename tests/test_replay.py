@@ -279,7 +279,7 @@ def test_history_is_the_days_published_before_this_one(tides, monkeypatch):
         return load(noted(), day, tz, lag)
 
     monkeypatch.setattr(replay, "load_history", spy)
-    monkeypatch.setattr(replay, "HISTORY_DAYS", 2)
+    monkeypatch.setattr(replay, "DEFAULT_HISTORY_DAYS", 2)
     replay.replay_day(tides, "f", D, GPS, 1)
     assert read == []
     replay.replay_day(tides, "f", D, _WithHistory(GPS), 2)

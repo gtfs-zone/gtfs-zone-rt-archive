@@ -23,11 +23,11 @@ import io
 import json
 import logging
 import time
-from datetime import date
 from typing import TYPE_CHECKING, Any
 
 import obstore
-from gtfs_zone_rt_delay_estimator.history import load_history, newest_history_date
+from gtfs_zone_rt_delay_estimator.config import DEFAULT_HISTORY_DAYS
+from gtfs_zone_rt_delay_estimator.history import history_dates, load_history
 from gtfs_zone_rt_delay_estimator.manifest import build_manifest, dump_manifest
 from gtfs_zone_rt_delay_estimator.predictors.base import Need
 from gtfs_zone_rt_delay_estimator.replay import FeedDay, replay, write_csv
@@ -47,6 +47,7 @@ from gtfs_zone_rt_archive.publish import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
+    from datetime import date
     from pathlib import Path
 
     from gtfs_zone_rt_delay_estimator.replay import Predictions
@@ -59,8 +60,6 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 MANIFEST = "methods.json"
-# Published service days a method that needs history sees, at most.
-HISTORY_DAYS = 28
 # The objects a replay reads. `build_day` uploads the descriptor last.
 INPUTS = (
     "trips_performed.csv",
@@ -203,13 +202,15 @@ def _feed_day(store: ObjectStore, prefix: str) -> FeedDay:
 def _history(
     store: ObjectStore, name: str, d: date, day: FeedDay, build_lag_days: int
 ) -> History:
-    newest = newest_history_date(d, build_lag_days).isoformat()
-    dates = [k for k in sorted(_dates(store, name)) if k <= newest][-HISTORY_DAYS:]
-    log.info("%s %s: history from %d days up to %s", name, d, len(dates), newest)
+    # The days the live worker learns from by default, so both see the same history.
+    window = history_dates(d, DEFAULT_HISTORY_DAYS, build_lag_days)
+    published = _dates(store, name)
+    dates = [k for k in window if k.isoformat() in published]
+    log.info("%s %s: history from %d days up to %s", name, d, len(dates), window[-1])
     return load_history(
         (
             (k, _rows(store, f"{package_prefix(name, k)}/stop_visits.csv"))
-            for k in map(date.fromisoformat, dates)
+            for k in dates
         ),
         d,
         day.tz,
