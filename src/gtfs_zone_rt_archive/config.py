@@ -125,14 +125,18 @@ class RecorderSettings:
 @dataclass(frozen=True)
 class BuildSettings:
     feeds: Path
+    # methods.yaml; unset replays nothing.
+    methods: Path | None
     raw: S3Settings
     tides: S3Settings
     gatus: GatusSettings
 
     @classmethod
     def from_env(cls) -> Self:
+        methods = os.environ.get("RT_ARCHIVE_METHODS")
         return cls(
             feeds=Path(_env("RT_ARCHIVE_FEEDS", "feeds.yaml")),
+            methods=Path(methods) if methods else None,
             raw=S3Settings.from_env("RAW_"),
             tides=S3Settings.from_env("TIDES_"),
             gatus=GatusSettings.from_env(),

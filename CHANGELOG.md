@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.6.0 (2026-12-25)
+
+### Feat
+
+- **pipeline**: replay prediction variants over each published day
+- **gtfs**: read calendar and calendar_dates for the trips running on a date
+
+### Fix
+
+- **replay**: learn from the same earlier days as the live worker
+- **gtfs**: count schedule times from noon minus 12 hours
+- **tides**: assign fixes to trips per vehicle by position and schedule
+
 ## v0.5.0 (2026-12-13)
 
 ### Feat

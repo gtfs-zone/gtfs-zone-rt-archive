@@ -1,6 +1,6 @@
 [project]
 name = "gtfs-zone-rt-archive"
-version = "0.5.0"
+version = "0.6.0"
 requires-python = ">=3.13"
 description = "Records GTFS-realtime feeds and publishes them as TIDES data packages"
 license = "AGPL-3.0-or-later"
@@ -8,6 +8,7 @@ dependencies = [
     "dagster==1.13.24",
     "dagster-postgres==0.29.24",
     "gtfs-realtime-bindings>=1.0",
+    "gtfs-zone-rt-delay-estimator",
     "httpx>=0.28",
     "obstore>=0.12",
     "pydantic>=2.12",
@@ -21,6 +22,9 @@ dependencies = [
 
 [project.scripts]
 gtfs-zone-rt-archive = "gtfs_zone_rt_archive.cli:main"
+
+[tool.uv.sources]
+gtfs-zone-rt-delay-estimator = { git = "https://github.com/gtfs-zone/gtfs-zone-rt-delay-estimator.git", tag = "v0.5.0" }
 
 [dependency-groups]
 dev = [

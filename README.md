@@ -12,6 +12,9 @@ Records GTFS-realtime feeds and publishes them as
   predictions, defined in the
   [gtfs-zone/TIDES](https://github.com/gtfs-zone/TIDES/tree/gtfs-zone/predictions)
   fork).
+- The same job replays each prediction variant listed in `methods.yaml` over
+  the package, with the methods of
+  [gtfs-zone-rt-delay-estimator](https://github.com/gtfs-zone/gtfs-zone-rt-delay-estimator).
 
 Published packages are browsable at https://accuracy.rt.gtfs.zone.
 
@@ -33,7 +36,10 @@ uv run gtfs-zone-rt-archive record
 
 A Dagster code location in feed-catalog's instance, one `tides_package`
 partition per feed and service date, scheduled daily at 16:00 UTC for each
-enabled feed's date `build_lag_days` back.
+enabled feed's date `build_lag_days` back. Each variant is an asset
+`predictions/<variant>` downstream of it, on the same partitions, and can be
+backfilled alone. The `replay_rebuilt` sensor replays the variants of a day whose
+package was rebuilt by a run that left them out.
 
 ```bash
 uv run --with dagster-webserver==1.13.24 dagster dev -m gtfs_zone_rt_archive.pipeline.definitions
@@ -42,6 +48,7 @@ uv run --with dagster-webserver==1.13.24 dagster dev -m gtfs_zone_rt_archive.pip
 | Env | Default | |
 | --- | --- | --- |
 | `RT_ARCHIVE_FEEDS` | `feeds.yaml` | feed list, also the partition keys |
+| `RT_ARCHIVE_METHODS` | unset | variants to replay, see gtfs-zone-infra `gtfs/rt-archive/methods.yaml`; none when unset |
 | `S3_ENDPOINT`, `S3_REGION` | -, `garage` | S3-compatible storage |
 | `RAW_S3_BUCKET`, `RAW_S3_ACCESS_KEY`, `RAW_S3_SECRET_KEY` | - | raw bucket (read) |
 | `TIDES_S3_BUCKET`, `TIDES_S3_ACCESS_KEY`, `TIDES_S3_SECRET_KEY` | - | public bucket |
@@ -49,18 +56,35 @@ uv run --with dagster-webserver==1.13.24 dagster dev -m gtfs_zone_rt_archive.pip
 | `GATUS_URL`, `GATUS_ENDPOINT_KEY`, `GATUS_TOKEN` | unset | publish heartbeat |
 
 Public layout: `tides/<feed>/<date>/{datapackage.json, <table>.csv}` (CSVs
-gzipped with `Content-Encoding: gzip`), `gtfs/<feed>/<sha8>.zip`,
-`index.json` and `dataset.json`.
+gzipped with `Content-Encoding: gzip`),
+`tides/<feed>/<date>/predictions/<variant>.csv` (columns, compression and headers
+of `stop_time_predictions.csv`, producer `gtfs.zone/<variant>`),
+`gtfs/<feed>/<sha8>.zip`, `index.json`, `methods.json`
+([format](https://github.com/gtfs-zone/gtfs-zone-rt-delay-estimator/blob/main/docs/methods-json.md)),
+which describes the variants that are replayed now, and `dataset.json`.
 
-- `index.json`: per feed, `producer`, `feedId` (the feed's id in feed-catalog,
-  from `feed_id` in `feeds.yaml`; absent when unset) and `dates` with each
-  package's counts and coverage. A changed `feed_id` shows after the feed's
-  next build.
-- `dataset.json`: the bucket's description of itself for
-  <https://gtfs.zone/data/>: dataset `rt-archive` with `modified`, `index`,
-  `files` (`index.json` with its size and sha256) and `source`. Written last
-  in each publish. The format is documented at
-  <https://gtfs.zone/data/format/>; `$schema` names its JSON Schema.
+`index.json` has, under `feeds.<feed>`, `producer`, `feedId` (the feed's id in
+feed-catalog, from `feed_id` in `feeds.yaml`; absent when unset) and `dates`. A
+changed `feed_id` shows after the feed's next build. Under `dates.<date>`:
+
+| Key | |
+| --- | --- |
+| `trips` | trips performed |
+| `predictions` | rows of `stop_time_predictions.csv` |
+| `coverage` | share of the day that was recorded, 0 to 1 |
+| `variants` | replayed variants by id, absent when there are none |
+
+A variant has the method's `version`, its `params_hash`, `rows`, and `bytes`: the
+size of the gzipped CSV, which is what a download transfers. Rebuilding a package
+drops its variants from the index until they are replayed. A `version` or
+`params_hash` other than in `methods.json` is output of an earlier method or
+params, and an id that is not there belongs to a variant no longer replayed.
+
+`dataset.json` is the bucket's description of itself for
+<https://gtfs.zone/data/>: dataset `rt-archive` with `modified`, `index`, `files`
+(`index.json` and `methods.json` with their size and sha256) and `source`. It is
+written after every change to either file. The format is documented at
+<https://gtfs.zone/data/format/>; `$schema` names its JSON Schema.
 
 ## License
 
