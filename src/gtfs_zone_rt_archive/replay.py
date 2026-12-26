@@ -38,8 +38,10 @@ from gtfs_zone_rt_archive.publish import (
     BASE_URL,
     CSV_ATTRIBUTES,
     JSON_ATTRIBUTES,
+    MANIFEST,
     edit_index,
     package_prefix,
+    publish_dataset,
     put,
     read_index,
     unlist_variants,
@@ -59,7 +61,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-MANIFEST = "methods.json"
 # The objects a replay reads. `build_day` uploads the descriptor last.
 INPUTS = (
     "trips_performed.csv",
@@ -91,6 +92,7 @@ def publish_manifest(store: ObjectStore, variants: Iterable[Variant]) -> None:
     data = dump_manifest(build_manifest(variants)).encode()
     if raw.get_bytes(store, MANIFEST) != data:
         put(store, MANIFEST, data, **JSON_ATTRIBUTES)
+        publish_dataset(store)
 
 
 def replay_day(

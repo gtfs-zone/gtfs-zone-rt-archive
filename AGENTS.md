@@ -39,7 +39,7 @@ date. `publish.build_day` picks the GTFS snapshot live at local noon
 (`gtfs.py`), reads the raw hours from local midnight of D (or the service
 day's start, noon minus 12 h, when that is earlier) to midnight of
 D + build_lag_days + 1 (`raw.py`), feeds the polls to `tides.DayBuilder` and
-uploads the package and `index.json`. Actuals are `actuals.actual_times()`, a
+uploads the package, `index.json` and, last, `dataset.json`. Actuals are `actuals.actual_times()`, a
 port of the pollers' scratch `build.py`, over each vehicle's fixes in a
 trip's schedule window; `DayBuilder._assign` gives each trip the vehicle of
 its route that ran it, tagged or not (untagged trips come from the calendar).
@@ -57,6 +57,8 @@ location from loading.
 
 - Every write of `index.json` goes through `publish.edit_index`, a conditional put
   that retries, so concurrent steps and runs keep each other's entries.
+- `publish.publish_dataset` rewrites `dataset.json` after every change to
+  `index.json` or `methods.json`; a new writer of either must call it.
 - `build_day` takes the day's variants off the index before its first upload. A
   replay lists its variant only if the package is still the one it read.
 - Runs execute in the code server pod, one step at a time (`executor` in

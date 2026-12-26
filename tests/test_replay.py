@@ -2,6 +2,7 @@
 
 import csv
 import gzip
+import hashlib
 import io
 import json
 import threading
@@ -37,6 +38,17 @@ def _get(store, key):
 
 def _day(store, d=D):
     return publish.read_index(store)["feeds"]["f"]["dates"].get(d.isoformat())
+
+
+def _assert_described(store):
+    """dataset.json matches the files as they are in the bucket."""
+    [dataset] = json.loads(_get(store, "dataset.json"))["datasets"]
+    assert [f["path"] for f in dataset["files"]] == ["index.json", "methods.json"]
+    for file in dataset["files"]:
+        data = _get(store, file["path"])
+        assert file["bytes"] == len(data)
+        assert file["sha256"] == hashlib.sha256(data).hexdigest()
+    assert dataset["modified"] == publish.read_index(store)["generated"]
 
 
 def _build(stores):
@@ -153,7 +165,7 @@ def test_a_variant_of_a_package_rebuilt_meanwhile_is_not_listed(
         table = publish.csv_bytes("stop_visits", [])
         obstore.put(tides, f"{PREFIX}/stop_visits.csv", gzip.compress(table))
         entry = {"trips": 1, "predictions": 1, "coverage": 1.0}
-        publish.update_index(tides, "f", "test", D, entry)
+        publish.update_index(tides, "f", FEED, D, entry)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(replay, step, rebuild_first)
@@ -173,7 +185,7 @@ def test_a_rebuild_between_the_check_and_the_write_is_noticed(tides, monkeypatch
             table = publish.csv_bytes("stop_visits", [])
             obstore.put(tides, f"{PREFIX}/stop_visits.csv", gzip.compress(table))
             entry = {"trips": 1, "predictions": 1, "coverage": 1.0}
-            publish.update_index(tides, "f", "test", D, entry)
+            publish.update_index(tides, "f", FEED, D, entry)
         return tags
 
     monkeypatch.setattr(replay, "_input_tags", rebuilt_right_after)
@@ -187,7 +199,7 @@ def test_concurrent_index_edits_all_survive():
     store = MemoryStore()
     days = [D + timedelta(days=i) for i in range(2)]
     for d in days:
-        publish.update_index(store, "f", "test", d, {"trips": 1})
+        publish.update_index(store, "f", FEED, d, {"trips": 1})
     start = threading.Barrier(12)
     errors = []
 
@@ -215,6 +227,41 @@ def test_concurrent_index_edits_all_survive():
         assert set(_day(store, d)["variants"]) == {f"v{n}" for n in range(6)}
 
 
+def test_the_dataset_follows_every_replay_step(tides):
+    replay.publish_manifest(tides, [GPS])
+    _assert_described(tides)
+    _replay(tides)
+    _assert_described(tides)
+    publish.unlist_variants(tides, "f", D, "gps")
+    _assert_described(tides)
+    replay.publish_manifest(tides, [GPS, SCHEDULE])
+    _assert_described(tides)
+
+
+def test_a_dataset_write_overtaken_by_another_edit_is_repeated(tides, monkeypatch):
+    replay.publish_manifest(tides, [GPS])
+    original = publish.put
+    once = []
+
+    def overtaken(store, key, data, **attributes):
+        if key == "dataset.json" and not once:
+            once.append(True)
+            publish.update_index(tides, "g", FEED, D, {"trips": 2})
+        original(store, key, data, **attributes)
+
+    monkeypatch.setattr(publish, "put", overtaken)
+    publish.update_index(tides, "f", FEED, D, {"trips": 1})
+    assert list(publish.read_index(tides)["feeds"]) == ["f", "g"]
+    _assert_described(tides)
+
+
+def test_the_manifest_alone_is_not_described():
+    store = MemoryStore()
+    replay.publish_manifest(store, [GPS])
+    with pytest.raises(FileNotFoundError):
+        _get(store, "dataset.json")
+
+
 def test_two_first_writers_of_the_index_both_land():
     store = MemoryStore()
     once = []
@@ -222,7 +269,7 @@ def test_two_first_writers_of_the_index_both_land():
     def edit(index):
         if not once:
             once.append(True)
-            publish.update_index(store, "g", "test", D, {"trips": 2})
+            publish.update_index(store, "g", FEED, D, {"trips": 2})
         index["feeds"]["f"] = {"producer": "test", "dates": {}}
         return True
 
@@ -266,7 +313,7 @@ def test_history_is_the_days_published_before_this_one(tides, monkeypatch):
         d = D - timedelta(days=back)
         for table in ("stop_visits.csv", "datapackage.json"):
             obstore.copy(tides, f"{PREFIX}/{table}", f"tides/f/{d}/{table}")
-        publish.update_index(tides, "f", "test", d, {"trips": 1})
+        publish.update_index(tides, "f", FEED, d, {"trips": 1})
     read = []
     load = replay.load_history
 

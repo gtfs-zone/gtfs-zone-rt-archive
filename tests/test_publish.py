@@ -2,6 +2,7 @@
 
 import csv
 import gzip
+import hashlib
 import io
 import json
 from datetime import date, timedelta
@@ -104,6 +105,99 @@ def test_a_day_without_recording_removes_its_package(stores):
     assert keys == []
     index = json.loads(_get(tides_store, "index.json"))
     assert index["feeds"]["f"]["dates"] == {}
+
+
+def _record_puts(monkeypatch):
+    written = []
+    put = obstore.put
+
+    def recording_put(store, key, *args, **kwargs):
+        written.append(key)
+        return put(store, key, *args, **kwargs)
+
+    monkeypatch.setattr(obstore, "put", recording_put)
+    return written
+
+
+def test_dataset_describes_the_index(stores):
+    raw_store, tides_store = stores
+    publish.build_day(raw_store, tides_store, "f", FEED, D)
+    index = _get(tides_store, "index.json")
+    # No feed_url, license or attribution: unknown keys are omitted, never null.
+    descriptor = json.loads(_get(tides_store, "dataset.json"))
+    assert next(iter(descriptor)) == "$schema"
+    assert descriptor == {
+        "$schema": "https://gtfs.zone/data/dataset.schema.json",
+        "version": 1,
+        "datasets": [
+            {
+                "id": "rt-archive",
+                "modified": json.loads(index)["generated"],
+                "index": "https://rt-archive.gtfs.zone/index.json",
+                "files": [
+                    {
+                        "path": "index.json",
+                        "type": "application/json",
+                        "bytes": len(index),
+                        "sha256": hashlib.sha256(index).hexdigest(),
+                    }
+                ],
+                "source": "https://github.com/gtfs-zone/gtfs-zone-rt-archive",
+            }
+        ],
+    }
+    attributes = obstore.get(tides_store, "dataset.json").attributes
+    assert attributes["Content-Type"] == "application/json"
+    assert attributes["Cache-Control"] == publish.INDEX_CACHE
+
+
+def test_dataset_is_written_last(stores, monkeypatch):
+    raw_store, tides_store = stores
+    written = _record_puts(monkeypatch)
+    publish.build_day(raw_store, tides_store, "f", FEED, D)
+    assert written[-2:] == ["index.json", "dataset.json"]
+    assert written.count("dataset.json") == 1
+
+    # Removing a package publishes too.
+    for batch in obstore.list(raw_store, prefix="raw/f/2026-11-05/"):
+        obstore.delete(raw_store, [m["path"] for m in batch])
+    written.clear()
+    publish.build_day(raw_store, tides_store, "f", FEED, D)
+    assert written == ["index.json", "dataset.json"]
+
+
+def test_a_failed_dataset_write_fails_the_build_and_keeps_the_package(
+    stores, monkeypatch
+):
+    raw_store, tides_store = stores
+    put = publish.put
+
+    def failing_put(store, key, data, **attributes):
+        if key == "dataset.json":
+            raise OSError("put failed")
+        put(store, key, data, **attributes)
+
+    monkeypatch.setattr(publish, "put", failing_put)
+    with pytest.raises(OSError, match="put failed"):
+        publish.build_day(raw_store, tides_store, "f", FEED, D)
+    index = json.loads(_get(tides_store, "index.json"))
+    assert list(index["feeds"]["f"]["dates"]) == ["2026-11-05"]
+    assert _get(tides_store, "tides/f/2026-11-05/datapackage.json")
+
+
+def test_index_carries_the_configured_feed_id(stores):
+    raw_store, tides_store = stores
+    with_id = FEED.model_copy(update={"feed_id": "f-8c5d5cc66b"})
+    entry = publish.build_day(raw_store, tides_store, "f", FEED, D)
+    assert "feedId" not in json.loads(_get(tides_store, "index.json"))["feeds"]["f"]
+
+    publish.build_day(raw_store, tides_store, "f", with_id, D)
+    index = json.loads(_get(tides_store, "index.json"))
+    assert index["feeds"]["f"] == {
+        "producer": "test",
+        "feedId": "f-8c5d5cc66b",
+        "dates": {"2026-11-05": entry},
+    }
 
 
 def test_trips_before_midnight_when_the_clocks_go_forward_are_built():

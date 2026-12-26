@@ -59,11 +59,13 @@ Public layout: `tides/<feed>/<date>/{datapackage.json, <table>.csv}` (CSVs
 gzipped with `Content-Encoding: gzip`),
 `tides/<feed>/<date>/predictions/<variant>.csv` (columns, compression and headers
 of `stop_time_predictions.csv`, producer `gtfs.zone/<variant>`),
-`gtfs/<feed>/<sha8>.zip`, `index.json` and `methods.json`
+`gtfs/<feed>/<sha8>.zip`, `index.json`, `methods.json`
 ([format](https://github.com/gtfs-zone/gtfs-zone-rt-delay-estimator/blob/main/docs/methods-json.md)),
-which describes the variants that are replayed now.
+which describes the variants that are replayed now, and `dataset.json`.
 
-`index.json` has, under `feeds.<feed>.dates.<date>`:
+`index.json` has, under `feeds.<feed>`, `producer`, `feedId` (the feed's id in
+feed-catalog, from `feed_id` in `feeds.yaml`; absent when unset) and `dates`. A
+changed `feed_id` shows after the feed's next build. Under `dates.<date>`:
 
 | Key | |
 | --- | --- |
@@ -77,6 +79,12 @@ size of the gzipped CSV, which is what a download transfers. Rebuilding a packag
 drops its variants from the index until they are replayed. A `version` or
 `params_hash` other than in `methods.json` is output of an earlier method or
 params, and an id that is not there belongs to a variant no longer replayed.
+
+`dataset.json` is the bucket's description of itself for
+<https://gtfs.zone/data/>: dataset `rt-archive` with `modified`, `index`, `files`
+(`index.json` and `methods.json` with their size and sha256) and `source`. It is
+written after every change to either file. The format is documented at
+<https://gtfs.zone/data/format/>; `$schema` names its JSON Schema.
 
 ## License
 

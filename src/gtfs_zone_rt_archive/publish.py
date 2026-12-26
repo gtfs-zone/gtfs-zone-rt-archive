@@ -2,7 +2,8 @@
 
 Layout: tides/<feed>/<date>/{datapackage.json, <table>.csv} with the CSVs
 stored gzipped (Content-Encoding: gzip), gtfs/<feed>/<sha8>.zip for the
-snapshot a package was built against, and index.json listing every package.
+snapshot a package was built against, index.json listing every package, and
+dataset.json describing the bucket for https://gtfs.zone/data/.
 `replay.py` adds tides/<feed>/<date>/predictions/<variant>.csv and methods.json.
 """
 
@@ -10,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import hashlib
 import io
 import json
 import logging
@@ -42,6 +44,10 @@ BASE_URL = "https://rt-archive.gtfs.zone"
 TIDES_REF = "867222a07c9d570c0f0e05eea42caea066e1b366"
 TIDES_SPEC = f"https://raw.githubusercontent.com/gtfs-zone/TIDES/{TIDES_REF}/spec"
 INDEX = "index.json"
+MANIFEST = "methods.json"
+DATASET = "dataset.json"
+DATASET_SCHEMA = "https://gtfs.zone/data/dataset.schema.json"
+SOURCE_URL = "https://github.com/gtfs-zone/gtfs-zone-rt-archive"
 PACKAGE_CACHE = "public, max-age=86400"
 INDEX_CACHE = "public, max-age=600"
 CSV_ATTRIBUTES = {
@@ -112,7 +118,7 @@ def build_day(
     loaded = load_gtfs(raw_store, name, d)
     if loaded is None:
         log.info("%s %s: no static GTFS", name, d)
-        _unpublish(tides_store, name, d)
+        _unpublish(tides_store, name, feed, d)
         return None
     sha8, gtfs = loaded
     midnight = local_midnight(d, gtfs.tz)
@@ -132,7 +138,7 @@ def build_day(
         builder.withdraw_all(rec.coverage[-1][1])
     if not rec.coverage:
         log.info("%s %s: no recording", name, d)
-        _unpublish(tides_store, name, d)
+        _unpublish(tides_store, name, feed, d)
         return None
     package = builder.finish()
     log.info(
@@ -178,7 +184,7 @@ def build_day(
         "predictions": package.counts["stop_time_predictions"],
         "coverage": round(covered / (day[1] - day[0]), 3),
     }
-    update_index(tides_store, name, feed.producer, d, entry)
+    update_index(tides_store, name, feed, d, entry)
     return entry
 
 
@@ -237,7 +243,8 @@ def read_index(store: ObjectStore) -> dict[str, Any]:
 
 
 def edit_index(store: ObjectStore, edit: Callable[[dict[str, Any]], bool]) -> None:
-    """Apply `edit` to index.json without losing anyone else's edit.
+    """Apply `edit` to index.json without losing anyone else's edit, then
+    describe the result in dataset.json.
 
     `edit` changes the index in place and returns whether it did. The write is
     conditional on the index still being the one read; otherwise `edit` runs
@@ -269,6 +276,7 @@ def edit_index(store: ObjectStore, edit: Callable[[dict[str, Any]], bool]) -> No
             log.info("%s changed while editing it, try %d", INDEX, attempt + 1)
             time.sleep(random.uniform(0, min(2.0, 0.05 * 2**attempt)))
         else:
+            publish_dataset(store)
             return
     raise RuntimeError(f"{INDEX} kept changing, gave up after {INDEX_TRIES} tries")
 
@@ -276,7 +284,7 @@ def edit_index(store: ObjectStore, edit: Callable[[dict[str, Any]], bool]) -> No
 def update_index(
     store: ObjectStore,
     name: str,
-    producer: str,
+    feed: Feed,
     d: date,
     entry: dict[str, Any] | None,
 ) -> None:
@@ -287,13 +295,16 @@ def update_index(
     """
 
     def edit(index: dict[str, Any]) -> bool:
-        feed = index["feeds"].setdefault(name, {"producer": producer, "dates": {}})
-        feed["producer"] = producer
+        dates = index["feeds"].get(name, {}).get("dates", {})
         if entry is None:
-            feed["dates"].pop(d.isoformat(), None)
+            dates.pop(d.isoformat(), None)
         else:
-            feed["dates"][d.isoformat()] = dict(entry)
-        feed["dates"] = dict(sorted(feed["dates"].items()))
+            dates[d.isoformat()] = dict(entry)
+        index["feeds"][name] = {
+            "producer": feed.producer,
+            **({"feedId": feed.feed_id} if feed.feed_id else {}),
+            "dates": dict(sorted(dates.items())),
+        }
         return True
 
     edit_index(store, edit)
@@ -317,7 +328,58 @@ def unlist_variants(
     edit_index(store, edit)
 
 
-def _unpublish(store: ObjectStore, name: str, d: date) -> None:
+def publish_dataset(store: ObjectStore) -> None:
+    """Write dataset.json for the index.json and methods.json now in the bucket.
+
+    Concurrent writers may finish in any order, so each one reads the files again
+    after its write and repeats it if they are no longer what it described.
+    """
+    described = None
+    for _ in range(INDEX_TRIES):
+        files = {
+            key: data
+            for key in (INDEX, MANIFEST)
+            if (data := raw.get_bytes(store, key)) is not None
+        }
+        # Before the first package there is nothing to describe.
+        if INDEX not in files or files == described:
+            return
+        body = json.dumps(dataset(files), indent=1).encode()
+        put(store, DATASET, body, **JSON_ATTRIBUTES)
+        described = files
+    raise RuntimeError(f"{INDEX} kept changing while describing it in {DATASET}")
+
+
+def dataset(files: dict[str, bytes]) -> dict[str, Any]:
+    """The bucket's description of itself (https://gtfs.zone/data/format/).
+
+    It carries no feed_url, since package paths use this archive's feed names,
+    and no license, since each feed keeps its publisher's terms.
+    """
+    return {
+        "$schema": DATASET_SCHEMA,
+        "version": 1,
+        "datasets": [
+            {
+                "id": "rt-archive",
+                "modified": json.loads(files[INDEX])["generated"],
+                "index": f"{BASE_URL}/{INDEX}",
+                "files": [
+                    {
+                        "path": path,
+                        "type": "application/json",
+                        "bytes": len(data),
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                    }
+                    for path, data in files.items()
+                ],
+                "source": SOURCE_URL,
+            }
+        ],
+    }
+
+
+def _unpublish(store: ObjectStore, name: str, feed: Feed, d: date) -> None:
     index = read_index(store)
     dates = index["feeds"].get(name, {}).get("dates", {})
     if d.isoformat() not in dates:
@@ -328,4 +390,4 @@ def _unpublish(store: ObjectStore, name: str, d: date) -> None:
     ]
     if keys:
         obstore.delete(store, keys)
-    update_index(store, name, index["feeds"][name]["producer"], d, None)
+    update_index(store, name, feed, d, None)
