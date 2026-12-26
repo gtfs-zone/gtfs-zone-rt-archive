@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.7.0 (2026-12-26)
+
+### Feat
+
+- describe the archive as a Data Package instead of dataset.json
+- point dataset.json at its schema
+- publish dataset.json and catalog feed ids
+
 ## v0.6.0 (2026-12-25)
 
 ### Feat
