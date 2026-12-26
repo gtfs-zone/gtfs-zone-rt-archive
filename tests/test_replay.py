@@ -7,7 +7,9 @@ import io
 import json
 import threading
 from datetime import date, timedelta
+from pathlib import Path
 
+import jsonschema
 import obstore
 import pytest
 from gtfs_zone_rt_delay_estimator.predictors.base import Need
@@ -20,6 +22,7 @@ from gtfs_zone_rt_archive.config import Feed
 from gtfs_zone_rt_archive.tides import columns
 
 D = date(2026, 11, 5)
+PROFILE = Path(__file__).parent / "fixtures" / "datapackage-2.0-profile.json"
 PREFIX = "tides/f/2026-11-05"
 FEED = Feed(
     enabled=True,
@@ -41,14 +44,16 @@ def _day(store, d=D):
 
 
 def _assert_described(store):
-    """dataset.json matches the files as they are in the bucket."""
-    [dataset] = json.loads(_get(store, "dataset.json"))["datasets"]
-    assert [f["path"] for f in dataset["files"]] == ["index.json", "methods.json"]
-    for file in dataset["files"]:
-        data = _get(store, file["path"])
-        assert file["bytes"] == len(data)
-        assert file["sha256"] == hashlib.sha256(data).hexdigest()
-    assert dataset["modified"] == publish.read_index(store)["generated"]
+    """The root package is valid and matches the files as they are in the bucket."""
+    descriptor = json.loads(_get(store, "datapackage.json"))
+    jsonschema.validate(descriptor, json.loads(PROFILE.read_text()))
+    resources = descriptor["resources"]
+    assert [r["path"] for r in resources] == ["index.json", "methods.json"]
+    for resource in resources:
+        data = _get(store, resource["path"])
+        assert resource["bytes"] == len(data)
+        assert resource["hash"] == f"sha256:{hashlib.sha256(data).hexdigest()}"
+    assert descriptor["created"] == publish.read_index(store)["generated"]
 
 
 def _build(stores):
@@ -227,7 +232,7 @@ def test_concurrent_index_edits_all_survive():
         assert set(_day(store, d)["variants"]) == {f"v{n}" for n in range(6)}
 
 
-def test_the_dataset_follows_every_replay_step(tides):
+def test_the_root_package_follows_every_replay_step(tides):
     replay.publish_manifest(tides, [GPS])
     _assert_described(tides)
     _replay(tides)
@@ -238,13 +243,13 @@ def test_the_dataset_follows_every_replay_step(tides):
     _assert_described(tides)
 
 
-def test_a_dataset_write_overtaken_by_another_edit_is_repeated(tides, monkeypatch):
+def test_a_root_package_write_overtaken_by_another_edit_is_repeated(tides, monkeypatch):
     replay.publish_manifest(tides, [GPS])
     original = publish.put
     once = []
 
     def overtaken(store, key, data, **attributes):
-        if key == "dataset.json" and not once:
+        if key == "datapackage.json" and not once:
             once.append(True)
             publish.update_index(tides, "g", FEED, D, {"trips": 2})
         original(store, key, data, **attributes)
@@ -259,7 +264,7 @@ def test_the_manifest_alone_is_not_described():
     store = MemoryStore()
     replay.publish_manifest(store, [GPS])
     with pytest.raises(FileNotFoundError):
-        _get(store, "dataset.json")
+        _get(store, "datapackage.json")
 
 
 def test_two_first_writers_of_the_index_both_land():

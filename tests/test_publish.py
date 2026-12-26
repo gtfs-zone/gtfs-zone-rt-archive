@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 from datetime import date, timedelta
+from importlib.metadata import version
 from pathlib import Path
 
 import jsonschema
@@ -119,61 +120,81 @@ def _record_puts(monkeypatch):
     return written
 
 
-def test_dataset_describes_the_index(stores):
+def test_root_package_describes_the_index(stores):
     raw_store, tides_store = stores
     publish.build_day(raw_store, tides_store, "f", FEED, D)
     index = _get(tides_store, "index.json")
-    # No feed_url, license or attribution: unknown keys are omitted, never null.
-    descriptor = json.loads(_get(tides_store, "dataset.json"))
+    # No feed_url, licenses or sources: unknown keys are omitted, never null.
+    descriptor = json.loads(_get(tides_store, "datapackage.json"))
     assert next(iter(descriptor)) == "$schema"
     assert descriptor == {
-        "$schema": "https://gtfs.zone/data/dataset.schema.json",
-        "version": 1,
-        "datasets": [
+        "$schema": "https://datapackage.org/profiles/2.0/datapackage.json",
+        "name": "rt-archive",
+        "id": "https://gtfs.zone/data/rt-archive/",
+        "title": "Recorded realtime",
+        "homepage": "https://gtfs.zone/data/rt-archive/",
+        "created": json.loads(index)["generated"],
+        "resources": [
             {
-                "id": "rt-archive",
-                "modified": json.loads(index)["generated"],
-                "index": "https://rt-archive.gtfs.zone/index.json",
-                "files": [
-                    {
-                        "path": "index.json",
-                        "type": "application/json",
-                        "bytes": len(index),
-                        "sha256": hashlib.sha256(index).hexdigest(),
-                    }
-                ],
-                "source": "https://github.com/gtfs-zone/gtfs-zone-rt-archive",
+                "name": "index",
+                "path": "index.json",
+                "format": "json",
+                "mediatype": "application/json",
+                "bytes": len(index),
+                "hash": f"sha256:{hashlib.sha256(index).hexdigest()}",
             }
         ],
+        "gtfs_zone": {
+            "index": "https://rt-archive.gtfs.zone/index.json",
+            "documentation": (
+                "https://github.com/gtfs-zone/gtfs-zone-rt-archive"
+                "/blob/main/README.md#published-files"
+            ),
+            "generators": [
+                {
+                    "name": name,
+                    "version": version(name),
+                    "url": f"https://github.com/gtfs-zone/{name}",
+                }
+                for name in ("gtfs-zone-rt-archive", "gtfs-zone-rt-delay-estimator")
+            ],
+        },
     }
-    attributes = obstore.get(tides_store, "dataset.json").attributes
+    attributes = obstore.get(tides_store, "datapackage.json").attributes
     assert attributes["Content-Type"] == "application/json"
     assert attributes["Cache-Control"] == publish.INDEX_CACHE
 
 
-def test_dataset_is_written_last(stores, monkeypatch):
+def test_the_documentation_link_names_a_readme_heading():
+    anchor = publish.DOCUMENTATION.partition("#")[2]
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    headings = [h[3:] for h in readme.splitlines() if h.startswith("## ")]
+    assert anchor in [h.lower().replace(" ", "-") for h in headings]
+
+
+def test_root_package_is_written_last(stores, monkeypatch):
     raw_store, tides_store = stores
     written = _record_puts(monkeypatch)
     publish.build_day(raw_store, tides_store, "f", FEED, D)
-    assert written[-2:] == ["index.json", "dataset.json"]
-    assert written.count("dataset.json") == 1
+    assert written[-2:] == ["index.json", "datapackage.json"]
+    assert written.count("datapackage.json") == 1
 
     # Removing a package publishes too.
     for batch in obstore.list(raw_store, prefix="raw/f/2026-11-05/"):
         obstore.delete(raw_store, [m["path"] for m in batch])
     written.clear()
     publish.build_day(raw_store, tides_store, "f", FEED, D)
-    assert written == ["index.json", "dataset.json"]
+    assert written == ["index.json", "datapackage.json"]
 
 
-def test_a_failed_dataset_write_fails_the_build_and_keeps_the_package(
+def test_a_failed_root_package_write_fails_the_build_and_keeps_the_package(
     stores, monkeypatch
 ):
     raw_store, tides_store = stores
     put = publish.put
 
     def failing_put(store, key, data, **attributes):
-        if key == "dataset.json":
+        if key == "datapackage.json":
             raise OSError("put failed")
         put(store, key, data, **attributes)
 
