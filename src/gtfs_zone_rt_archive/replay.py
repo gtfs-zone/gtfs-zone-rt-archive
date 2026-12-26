@@ -41,7 +41,7 @@ from gtfs_zone_rt_archive.publish import (
     MANIFEST,
     edit_index,
     package_prefix,
-    publish_dataset,
+    publish_root_package,
     put,
     read_index,
     unlist_variants,
@@ -92,7 +92,7 @@ def publish_manifest(store: ObjectStore, variants: Iterable[Variant]) -> None:
     data = dump_manifest(build_manifest(variants)).encode()
     if raw.get_bytes(store, MANIFEST) != data:
         put(store, MANIFEST, data, **JSON_ATTRIBUTES)
-        publish_dataset(store)
+        publish_root_package(store)
 
 
 def replay_day(

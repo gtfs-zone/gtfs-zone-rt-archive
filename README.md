@@ -55,13 +55,19 @@ uv run --with dagster-webserver==1.13.24 dagster dev -m gtfs_zone_rt_archive.pip
 | `RAW_S3_ENDPOINT`, `RAW_S3_REGION`, `TIDES_S3_ENDPOINT`, `TIDES_S3_REGION` | `S3_ENDPOINT`, `S3_REGION` | per-bucket storage |
 | `GATUS_URL`, `GATUS_ENDPOINT_KEY`, `GATUS_TOKEN` | unset | publish heartbeat |
 
-Public layout: `tides/<feed>/<date>/{datapackage.json, <table>.csv}` (CSVs
-gzipped with `Content-Encoding: gzip`),
-`tides/<feed>/<date>/predictions/<variant>.csv` (columns, compression and headers
-of `stop_time_predictions.csv`, producer `gtfs.zone/<variant>`),
-`gtfs/<feed>/<sha8>.zip`, `index.json`, `methods.json`
-([format](https://github.com/gtfs-zone/gtfs-zone-rt-delay-estimator/blob/main/docs/methods-json.md)),
-which describes the variants that are replayed now, and `dataset.json`.
+## Published files
+
+Served at `https://rt-archive.gtfs.zone/`:
+
+| Path | |
+| --- | --- |
+| `datapackage.json` | the archive as a [Data Package](https://datapackage.org/), described below |
+| `index.json` | every published package and replayed variant, described below |
+| `methods.json` | the variants that are replayed now ([format](https://github.com/gtfs-zone/gtfs-zone-rt-delay-estimator/blob/main/docs/methods-json.md)) |
+| `tides/<feed>/<date>/datapackage.json` | one feed's service day as a TIDES data package |
+| `tides/<feed>/<date>/<table>.csv` | its tables ([columns](https://github.com/gtfs-zone/TIDES/tree/gtfs-zone/predictions/spec)), stored with `Content-Encoding: gzip` |
+| `tides/<feed>/<date>/predictions/<variant>.csv` | a variant's predictions, with the columns, compression and headers of `stop_time_predictions.csv` and producer `gtfs.zone/<variant>` |
+| `gtfs/<feed>/<sha8>.zip` | the GTFS snapshot a package was built against |
 
 `index.json` has, under `feeds.<feed>`, `producer`, `feedId` (the feed's id in
 feed-catalog, from `feed_id` in `feeds.yaml`; absent when unset) and `dates`. A
@@ -80,11 +86,13 @@ drops its variants from the index until they are replayed. A `version` or
 `params_hash` other than in `methods.json` is output of an earlier method or
 params, and an id that is not there belongs to a variant no longer replayed.
 
-`dataset.json` is the bucket's description of itself for
-<https://gtfs.zone/data/>: dataset `rt-archive` with `modified`, `index`, `files`
-(`index.json` and `methods.json` with their size and sha256) and `source`. It is
-written after every change to either file. The format is documented at
-<https://gtfs.zone/data/format/>; `$schema` names its JSON Schema.
+The root `datapackage.json` follows
+[Data Package v2](https://datapackage.org/standard/data-package/) and is listed at
+<https://gtfs.zone/data/>. Its resources are `index.json` and `methods.json`, with
+their size and sha256, not the daily packages. `created` is when `index.json` was
+last written. `gtfs_zone` has the URL of the index, `documentation` and
+`generators`: this package and gtfs-zone-rt-delay-estimator, which computes the
+variants, with their versions. It is written after every change to either file.
 
 ## License
 

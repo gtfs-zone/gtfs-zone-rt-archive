@@ -3,7 +3,7 @@
 Layout: tides/<feed>/<date>/{datapackage.json, <table>.csv} with the CSVs
 stored gzipped (Content-Encoding: gzip), gtfs/<feed>/<sha8>.zip for the
 snapshot a package was built against, index.json listing every package, and
-dataset.json describing the bucket for https://gtfs.zone/data/.
+a root datapackage.json describing the bucket for https://gtfs.zone/data/.
 `replay.py` adds tides/<feed>/<date>/predictions/<variant>.csv and methods.json.
 """
 
@@ -45,9 +45,14 @@ TIDES_REF = "867222a07c9d570c0f0e05eea42caea066e1b366"
 TIDES_SPEC = f"https://raw.githubusercontent.com/gtfs-zone/TIDES/{TIDES_REF}/spec"
 INDEX = "index.json"
 MANIFEST = "methods.json"
-DATASET = "dataset.json"
-DATASET_SCHEMA = "https://gtfs.zone/data/dataset.schema.json"
-SOURCE_URL = "https://github.com/gtfs-zone/gtfs-zone-rt-archive"
+# At the root of the bucket; each day's own is under its package_prefix().
+ROOT_PACKAGE = "datapackage.json"
+DATA_PACKAGE_PROFILE = "https://datapackage.org/profiles/2.0/datapackage.json"
+DATASET_PAGE = "https://gtfs.zone/data/rt-archive/"
+DOCUMENTATION = (
+    "https://github.com/gtfs-zone/gtfs-zone-rt-archive/blob/main/README.md"
+    "#published-files"
+)
 PACKAGE_CACHE = "public, max-age=86400"
 INDEX_CACHE = "public, max-age=600"
 CSV_ATTRIBUTES = {
@@ -244,7 +249,7 @@ def read_index(store: ObjectStore) -> dict[str, Any]:
 
 def edit_index(store: ObjectStore, edit: Callable[[dict[str, Any]], bool]) -> None:
     """Apply `edit` to index.json without losing anyone else's edit, then
-    describe the result in dataset.json.
+    describe the result in the root datapackage.json.
 
     `edit` changes the index in place and returns whether it did. The write is
     conditional on the index still being the one read; otherwise `edit` runs
@@ -276,7 +281,7 @@ def edit_index(store: ObjectStore, edit: Callable[[dict[str, Any]], bool]) -> No
             log.info("%s changed while editing it, try %d", INDEX, attempt + 1)
             time.sleep(random.uniform(0, min(2.0, 0.05 * 2**attempt)))
         else:
-            publish_dataset(store)
+            publish_root_package(store)
             return
     raise RuntimeError(f"{INDEX} kept changing, gave up after {INDEX_TRIES} tries")
 
@@ -328,8 +333,9 @@ def unlist_variants(
     edit_index(store, edit)
 
 
-def publish_dataset(store: ObjectStore) -> None:
-    """Write dataset.json for the index.json and methods.json now in the bucket.
+def publish_root_package(store: ObjectStore) -> None:
+    """Write the root datapackage.json for the index.json and methods.json now in
+    the bucket.
 
     Concurrent writers may finish in any order, so each one reads the files again
     after its write and repeats it if they are no longer what it described.
@@ -344,38 +350,48 @@ def publish_dataset(store: ObjectStore) -> None:
         # Before the first package there is nothing to describe.
         if INDEX not in files or files == described:
             return
-        body = json.dumps(dataset(files), indent=1).encode()
-        put(store, DATASET, body, **JSON_ATTRIBUTES)
+        body = json.dumps(root_package(files), indent=1).encode()
+        put(store, ROOT_PACKAGE, body, **JSON_ATTRIBUTES)
         described = files
-    raise RuntimeError(f"{INDEX} kept changing while describing it in {DATASET}")
+    raise RuntimeError(f"{INDEX} kept changing while describing it in {ROOT_PACKAGE}")
 
 
-def dataset(files: dict[str, bytes]) -> dict[str, Any]:
-    """The bucket's description of itself (https://gtfs.zone/data/format/).
+def root_package(files: dict[str, bytes]) -> dict[str, Any]:
+    """The whole archive as a Data Package (https://datapackage.org/).
 
     It carries no feed_url, since package paths use this archive's feed names,
-    and no license, since each feed keeps its publisher's terms.
+    and no licenses, since each feed keeps its publisher's terms.
     """
     return {
-        "$schema": DATASET_SCHEMA,
-        "version": 1,
-        "datasets": [
+        "$schema": DATA_PACKAGE_PROFILE,
+        "name": "rt-archive",
+        "id": DATASET_PAGE,
+        "title": "Recorded realtime",
+        "homepage": DATASET_PAGE,
+        "created": json.loads(files[INDEX])["generated"],
+        "resources": [
             {
-                "id": "rt-archive",
-                "modified": json.loads(files[INDEX])["generated"],
-                "index": f"{BASE_URL}/{INDEX}",
-                "files": [
-                    {
-                        "path": path,
-                        "type": "application/json",
-                        "bytes": len(data),
-                        "sha256": hashlib.sha256(data).hexdigest(),
-                    }
-                    for path, data in files.items()
-                ],
-                "source": SOURCE_URL,
+                "name": path.removesuffix(".json"),
+                "path": path,
+                "format": "json",
+                "mediatype": "application/json",
+                "bytes": len(data),
+                "hash": f"sha256:{hashlib.sha256(data).hexdigest()}",
             }
+            for path, data in files.items()
         ],
+        "gtfs_zone": {
+            "index": f"{BASE_URL}/{INDEX}",
+            "documentation": DOCUMENTATION,
+            "generators": [
+                {
+                    "name": name,
+                    "version": version(name),
+                    "url": f"https://github.com/gtfs-zone/{name}",
+                }
+                for name in ("gtfs-zone-rt-archive", "gtfs-zone-rt-delay-estimator")
+            ],
+        },
     }
 
 
