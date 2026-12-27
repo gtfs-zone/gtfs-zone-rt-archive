@@ -24,7 +24,7 @@ dependencies = [
 gtfs-zone-rt-archive = "gtfs_zone_rt_archive.cli:main"
 
 [tool.uv.sources]
-gtfs-zone-rt-delay-estimator = { git = "https://github.com/gtfs-zone/gtfs-zone-rt-delay-estimator.git", tag = "v0.6.1" }
+gtfs-zone-rt-delay-estimator = { git = "https://github.com/gtfs-zone/gtfs-zone-rt-delay-estimator.git", tag = "v0.7.0" }
 
 [dependency-groups]
 dev = [
