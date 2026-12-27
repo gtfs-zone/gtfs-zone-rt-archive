@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.9.0 (2026-12-27)
+
+### Feat
+
+- **replay**: replay with estimator v0.7.0
+
 ## v0.8.0 (2026-12-26)
 
 ### Feat
